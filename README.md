@@ -48,6 +48,14 @@ Embedded `wireguard-go` (`NEPacketTunnelProvider`) inside the System Extension. 
 - **Import:** Load any `.conf` or provider `.zip` (Mullvad, IVPN, ProtonVPN, self-hosted) via **WireGuard VPN → Import…** or `snatch_import_vpn_config`. Strips `DNS =` and shell hooks (`PreUp`/`PostUp`/`PreDown`/`PostDown`), writes sanitized profiles to `~/.config/snatch/vpn/` (`0600`), and never logs private keys, returns them over MCP, or saves them to `/Library/Preferences`.
 - **Tailscale coexistence:** Sets `excludeLocalNetworks = true` on `NEPacketTunnelNetworkSettings` plus exclusions for `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, and peer endpoints. Regular internet routes over WireGuard, LAN and Tailscale stay direct, and public DNS stays encrypted while `*.ts.net` routes to MagicDNS.
 
+### Telemetry & Security Sweeps
+
+Snatch streams flow events, `NEFilterReport` byte/duration stats, and DNS queries in batches from the extension's 8,192-entry staging buffers into a local SQLite WAL database at `~/.config/snatch/telemetry.db` (`0600`, 512 MiB cap, auto-pruned):
+
+- **3-tier retention:** 30 days of granular connections and DNS lookups, 365 days of hourly traffic rollups, permanent `seen_pairs` novelty baselines, and `binary_sightings` hash-drift history.
+- **Metadata only, never payloads:** Snatch doesn't MITM TLS or store request bodies. It extracts TLS ClientHello JA4 fingerprints, TLS version, ALPN, and ECH; query-stripped HTTP method, path, `Host`, and `User-Agent` (ignoring `Authorization` and `Cookie`); non-TLS protocol hints (`ssh`, `socks4/5`, `smtp`, `rdp`); DNS `rcode`, CNAME chains, TTL, and subdomain Shannon entropy; plus UID, full process ancestry (up to 8 hops), cached binary SHA-256 hashes, and secret-redacted command lines.
+- **One-call security sweeps:** Agents call `snatch_security_sweep` to check firewall/DNS/VPN posture, live external listening sockets, top outbound talkers, and 10 threat detectors (`first_seen`, `exfiltration`, `beaconing`, `dns_tunneling`, `dns_bypass`, `binary_drift`, `suspicious_procs`, `port_scan`, `deny_bursts`, `inbound`), then drill into any process with `snatch_process_timeline`, `snatch_query_connections`, `snatch_query_dns`, and `snatch_baseline_lookup`.
+
 ## Install
 
 Grab the Developer ID signed, Apple-notarized universal build (Apple Silicon + Intel, macOS 15+) from [Releases](https://github.com/pmndre/snatch/releases/latest):
@@ -78,20 +86,21 @@ sudo littlesnitch export-model > /tmp/ls-model.json && python3 scripts/import-li
 - **Kernel-verified XPC:** `NSXPCConnection.setCodeSigningRequirement` restricts Extension IPC to signed `Snatch.app`.
 - **Localhost-only API:** Bound to `127.0.0.1:47717` with a random 256-bit bearer token (`0600`).
 
-## MCP Tools (18)
+## MCP Tools (28)
 
 All tools declare MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) for Pine's `approve: "tainted"` policy.
 
-- **Read-only:** `snatch_status`, `snatch_list_pending`, `snatch_list_rules` (filter by `process`/`host`/`action`), `snatch_recent_connections`, `snatch_recent_dns`, `snatch_inspect_process` (signature, Team ID, entitlements, SHA-256).
+- **Read-only (core & live):** `snatch_status` (includes `telemetry_db` health and byte totals), `snatch_list_pending`, `snatch_list_rules` (filter by `process`/`host`/`action`), `snatch_active_connections` (live open flows with running byte counts), `snatch_listening_sockets` (live TCP LISTEN / bound UDP sockets with signing status), `snatch_inspect_process` (signature, Team ID, entitlements, SHA-256).
+- **Read-only (telemetry & security sweeps):** `snatch_security_sweep` (posture + 10 anomaly detectors + top talkers + listeners), `snatch_anomalies`, `snatch_query_connections` (time range, bytes, JA4, raw-IP, suspicious, compact mode), `snatch_query_dns` (RCODE, entropy, label length, NXDOMAIN), `snatch_traffic_summary` (24h to 1y rollups), `snatch_process_timeline`, `snatch_baseline_lookup`, `snatch_telemetry_stats`, `snatch_recent_connections`, `snatch_recent_dns`.
 - **Write:** `snatch_decide_flow` (`once`/`session`/`permanent`), `snatch_decide_batch` (bulk resolve; new rules immediately unblock matching flows), `snatch_add_rule` (optional TTL), `snatch_remove_rule` (non-immutable by UUID), `snatch_dns_block` (`exact`/`*.wildcard`; unblock overrides lists), `snatch_dns_subscriptions`, `snatch_set_dns_upstream` (`doh`/`dot`/`system`), `snatch_set_mode` (`smart_guard`/`ask_user`/`ask_pine`/`silent_deny`; bypass is UI-only), `snatch_reload_rules`, `snatch_import_vpn_config`, `snatch_remove_vpn_config`, `snatch_set_vpn` (`{enabled, profile?}`).
 
 ## Architecture
 
-`Snatch.app` (menu bar UI + localhost API on `127.0.0.1:47717`: `POST /mcp`, `GET /events` SSE for `pending_batch`/`audit_digest`/`flow_resolved`/`dns_blocked`/`mode_changed`/`vpn_changed`, `GET /health`; state in `~/.config/snatch/`) talks over Mach XPC and `NETunnelProviderSession` to one macOS Network System Extension (`dev.drcmda.snatch.network.systemextension`) running `NEFilterDataProvider`, `NEDNSProxyProvider`, `NEPacketTunnelProvider` (`wireguard-go`), and shared `ExtensionCore`.
+`Snatch.app` (menu bar UI, persistent SQLite WAL telemetry DB at `~/.config/snatch/telemetry.db`, and localhost API on `127.0.0.1:47717`: `POST /mcp`, `GET /events` SSE for `pending_batch`/`audit_digest`/`flow_resolved`/`dns_blocked`/`mode_changed`/`vpn_changed`, `GET /health`; state in `~/.config/snatch/`) talks over Mach XPC and `NETunnelProviderSession` to one macOS Network System Extension (`dev.drcmda.snatch.network.systemextension`) running `NEFilterDataProvider` (with `NEFilterReport` byte accounting), `NEDNSProxyProvider`, `NEPacketTunnelProvider` (`wireguard-go`), and shared `ExtensionCore`.
 
 - `SnatchApp/`: SwiftUI menu bar app, extension/VPN managers, rule store, HTTP/MCP/SSE server.
 - `SnatchExtension/`: Network System Extension (`Filter`, `DNSProxy`, `PacketTunnel`, `ExtensionCore`).
 - `WireGuardGo/`: Universal (`arm64` + `x86_64`) `wireguard-go` static library and C bridge.
-- `Shared/`: Models, specificity-ranked `RuleEngine`, TLS/HTTP/DNS parsers, `WireGuardConfig`, `ProcessInspector` (`SecCode`, `libproc`, `KERN_PROCARGS2`), XPC protocol.
+- `Shared/`: Models, `TelemetryStore` (SQLite WAL + rollups + anomaly detectors), specificity-ranked `RuleEngine`, TLS/JA4/HTTP/DNS parsers, `WireGuardConfig`, `ProcessInspector` (`SecCode`, `libproc`, `KERN_PROCARGS2`, listening sockets), XPC protocol.
 - `scripts/`: `build-wireguard-go.sh`, `snatch-mcp-stdio.py`, `import-littlesnitch.py`, `patch-mullvad-wg.py`.
-- `Tests/`: `SnatchCoreTests` (rule specificity, parsers, WireGuard config/redaction, Smart Guard, anti-deadlock, MCP guardrails).
+- `Tests/`: `SnatchCoreTests` (rule specificity, JA4/HTTP/DNS parsers, SQLite telemetry & anomaly detectors, WireGuard config/redaction, Smart Guard, anti-deadlock, MCP guardrails).
