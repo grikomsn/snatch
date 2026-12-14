@@ -7,6 +7,7 @@ import UniformTypeIdentifiers
 
 final class AppController: ObservableObject, SnatchControlDelegate {
     let ruleStore: RuleStore
+    let telemetryStore: TelemetryStore
     let extensionManager: SystemExtensionManager
     let extensionClient: ExtensionClient
     let wireGuardManager: WireGuardManager
@@ -45,6 +46,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     private var seenAuditPairs = Set<String>()
     private var pendingAuditItems: [[String: String]] = []
     private var auditDigestTimer: Timer?
+    private var telemetryPruneTimer: Timer?
     private var popoverRefreshTimer: Timer?
     private var isPopoverVisible = false
     private var cancellables = Set<AnyCancellable>()
@@ -53,6 +55,9 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     init() {
         let store = RuleStore()
         self.ruleStore = store
+        self.telemetryStore = TelemetryStore(
+            databaseURL: store.configDirectory.appendingPathComponent("telemetry.db")
+        )
         self.config = store.currentConfig()
         self.rules = store.allRules()
         self.extensionManager = SystemExtensionManager()
@@ -205,6 +210,10 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             }
         }
 
+        extensionClient.onTelemetryBatchReceived = { [weak self] batch in
+            self?.telemetryStore.ingestBatch(batch)
+        }
+
         httpServer.onControlPlaneIdentityChanged = { [weak self] identity in
             guard let self else { return }
             self.extensionClient.pushControlPlaneIdentity(identity)
@@ -314,6 +323,16 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         refreshPineRunningStatus()
         refreshTailscaleMagicDNS(force: true)
         updateTailscaleSyncTimer()
+
+        // Background retention pruning for the persistent SQLite telemetry DB (startup + every 6h)
+        DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 10.0) { [weak self] in
+            self?.telemetryStore.pruneExpiredData()
+        }
+        telemetryPruneTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600.0, repeats: true) { [weak self] _ in
+            DispatchQueue.global(qos: .background).async {
+                self?.telemetryStore.pruneExpiredData()
+            }
+        }
     }
 
     private static func findTailscaleCLI() -> String? {
@@ -938,8 +957,46 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             "total_dns_queries": currentStats.totalDNSQueries,
             "total_dns_blocked": currentStats.totalDNSBlocked,
             "dns_cache_entries": currentStats.dnsCacheEntries,
+            "total_bytes_out": currentStats.totalBytesOut,
+            "total_bytes_in": currentStats.totalBytesIn,
+            "active_flow_count": currentStats.activeFlowCount,
+            "telemetry_db": telemetryDBSummaryDict(),
             "vpn": vpnDict
         ]
+    }
+
+    private func telemetryDBSummaryDict() -> [String: Any] {
+        let s = telemetryStore.stats()
+        let iso = ISO8601DateFormatter()
+        var out: [String: Any] = [
+            "path": s.path,
+            "size_bytes": s.sizeBytes,
+            "max_size_bytes": s.maxSizeBytes,
+            "raw_retention_days": s.rawRetentionDays,
+            "hourly_retention_days": s.hourlyRetentionDays,
+            "flow_count": s.flowCount,
+            "dns_count": s.dnsCount,
+            "hourly_traffic_rows": s.hourlyTrafficRows,
+            "seen_pairs_count": s.seenPairsCount,
+            "binary_sightings_count": s.binarySightingsCount,
+            "total_bytes_out_recorded": s.totalBytesOutRecorded,
+            "total_bytes_in_recorded": s.totalBytesInRecorded
+        ]
+        if let oldest = s.oldestFlowAt { out["oldest_flow_at"] = iso.string(from: oldest) }
+        if let newest = s.newestFlowAt { out["newest_flow_at"] = iso.string(from: newest) }
+        return out
+    }
+
+    private func fetchActiveFlowsSync() -> [ActiveFlowSnapshot] {
+        guard xpcConnected else { return [] }
+        let sem = DispatchSemaphore(value: 0)
+        var result: [ActiveFlowSnapshot] = []
+        extensionClient.fetchActiveFlows { flows in
+            result = flows
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 2.0)
+        return result
     }
 
     func mcpListPending() -> [PendingFlow] {
@@ -958,6 +1015,16 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         hostFilter: String?,
         actionFilter: String?
     ) -> [ConnectionEvent] {
+        let dbEvents = telemetryStore.queryConnections(ConnectionQueryFilter(
+            process: processFilter,
+            host: hostFilter,
+            action: actionFilter,
+            limit: limit
+        ))
+        if !dbEvents.isEmpty {
+            return dbEvents
+        }
+
         let fresh = fetchSnapshotSync()
         stateLock.lock()
         var list = fresh?.recentConnections ?? recentConnections
@@ -983,6 +1050,15 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     }
 
     func mcpRecentDNS(limit: Int, domainFilter: String?, actionFilter: String?) -> [DNSLogEntry] {
+        let dbEntries = telemetryStore.queryDNS(DNSQueryFilter(
+            domain: domainFilter,
+            action: actionFilter,
+            limit: limit
+        ))
+        if !dbEntries.isEmpty {
+            return dbEntries
+        }
+
         let fresh = fetchSnapshotSync()
         stateLock.lock()
         var list = fresh?.recentDNS ?? recentDNS
@@ -995,6 +1071,173 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             list = list.filter { $0.action.lowercased() == a }
         }
         return Array(list.suffix(limit).reversed())
+    }
+
+    func mcpQueryConnections(_ filter: ConnectionQueryFilter) -> [ConnectionEvent] {
+        telemetryStore.queryConnections(filter)
+    }
+
+    func mcpQueryDNS(_ filter: DNSQueryFilter) -> [DNSLogEntry] {
+        telemetryStore.queryDNS(filter)
+    }
+
+    func mcpTrafficSummary(_ query: TrafficSummaryQuery) -> [[String: Any]] {
+        telemetryStore.trafficSummary(query)
+    }
+
+    func mcpDetectAnomalies(_ query: AnomalyQuery) -> [String: Any] {
+        telemetryStore.detectAnomalies(query)
+    }
+
+    func mcpProcessTimeline(process: String?, pid: Int32?, since: Date, until: Date, limit: Int) -> [String: Any] {
+        telemetryStore.processTimeline(process: process, pid: pid, since: since, until: until, limit: limit)
+    }
+
+    func mcpActiveConnections(processFilter: String?, hostFilter: String?, limit: Int) -> [ActiveFlowSnapshot] {
+        var list = fetchActiveFlowsSync()
+        if let p = processFilter?.lowercased(), !p.isEmpty {
+            list = list.filter {
+                $0.process.name.lowercased().contains(p)
+                    || $0.process.path.lowercased().contains(p)
+                    || ($0.process.signingID?.lowercased().contains(p) ?? false)
+            }
+        }
+        if let h = hostFilter?.lowercased(), !h.isEmpty {
+            list = list.filter {
+                ($0.remoteHostname?.lowercased().contains(h) ?? false)
+                    || $0.remoteIP.lowercased().contains(h)
+            }
+        }
+        return Array(list.prefix(limit))
+    }
+
+    func mcpListeningSockets(includeLoopback: Bool) -> [ListeningSocketInfo] {
+        ProcessInspector.inspectListeningSockets(includeLoopback: includeLoopback)
+    }
+
+    func mcpBaselineLookup(process: String?, host: String?, limit: Int) -> [[String: Any]] {
+        telemetryStore.baselineLookup(process: process, host: host, limit: limit)
+    }
+
+    func mcpTelemetryStats() -> TelemetryDBStats? {
+        telemetryStore.stats()
+    }
+
+    func mcpSecuritySweep(windowHours: Double, minExfilBytes: Int64, minBeaconHits: Int) -> [String: Any] {
+        let now = Date()
+        let since = now.addingTimeInterval(-windowHours * 3600.0)
+        let iso = ISO8601DateFormatter()
+        let status = mcpGetStatus()
+
+        let anomalies = telemetryStore.detectAnomalies(AnomalyQuery(
+            since: since,
+            until: now,
+            minExfilBytes: minExfilBytes,
+            minBeaconHits: minBeaconHits,
+            limitPerCategory: 20
+        ))
+
+        let topOutboundProcesses = telemetryStore.trafficSummary(TrafficSummaryQuery(
+            since: since,
+            until: now,
+            groupBy: "process",
+            direction: "outbound",
+            sortBy: "bytes_out",
+            limit: 10
+        ))
+        let topOutboundDomains = telemetryStore.trafficSummary(TrafficSummaryQuery(
+            since: since,
+            until: now,
+            groupBy: "domain",
+            direction: "outbound",
+            sortBy: "bytes_out",
+            limit: 10
+        ))
+        let topDeniedProcesses = telemetryStore.trafficSummary(TrafficSummaryQuery(
+            since: since,
+            until: now,
+            groupBy: "process",
+            action: "denied",
+            sortBy: "denies",
+            limit: 10
+        ))
+
+        let externalListeners = ProcessInspector.inspectListeningSockets(includeLoopback: false)
+        let listenerDicts: [[String: Any]] = externalListeners.prefix(40).map { s in
+            var d: [String: Any] = [
+                "pid": s.pid,
+                "process_name": s.processName,
+                "process_path": s.processPath,
+                "protocol": s.networkProtocol,
+                "local_address": s.localAddress,
+                "local_port": s.localPort,
+                "is_wildcard_bind": s.isWildcardBind,
+                "is_platform_binary": s.isPlatformBinary,
+                "is_ad_hoc_signed": s.isAdHocSigned
+            ]
+            if let sig = s.signingID { d["signing_id"] = sig }
+            if let team = s.teamID { d["team_id"] = team }
+            return d
+        }
+
+        let activeTop: [[String: Any]] = fetchActiveFlowsSync()
+            .sorted { ($0.bytesOut + $0.bytesIn) > ($1.bytesOut + $1.bytesIn) }
+            .prefix(15)
+            .map { f in
+                var d: [String: Any] = [
+                    "process": f.process.name,
+                    "path": f.process.path,
+                    "direction": f.direction,
+                    "target": "\(f.remoteHostname ?? f.remoteIP):\(f.remotePort)",
+                    "protocol": f.networkProtocol,
+                    "bytes_out": f.bytesOut,
+                    "bytes_in": f.bytesIn,
+                    "duration_ms": f.durationMs,
+                    "via_vpn": f.viaVPN
+                ]
+                if let ja4 = f.ja4 { d["ja4"] = ja4 }
+                return d
+            }
+
+        var postureWarnings: [String] = []
+        if (status["filter_running"] as? Bool) != true {
+            postureWarnings.append("Content filter provider is not running")
+        }
+        if (status["dns_proxy_running"] as? Bool) != true {
+            postureWarnings.append("Encrypted DNS proxy is not running")
+        }
+        if let mode = status["mode"] as? String, mode == "allow_all" || mode == "silent_allow" {
+            postureWarnings.append("Firewall is in permissive mode: \(mode)")
+        }
+        if (status["dns_upstream_mode"] as? String) == "system" {
+            postureWarnings.append("DNS upstream is set to unencrypted system resolver")
+        }
+        let unsignedListeners = externalListeners.filter { !$0.isPlatformBinary && ($0.isAdHocSigned || $0.signingID == nil) }
+        if !unsignedListeners.isEmpty {
+            postureWarnings.append("\(unsignedListeners.count) unsigned or ad-hoc process(es) listening on non-loopback interfaces")
+        }
+
+        return [
+            "sweep_at": iso.string(from: now),
+            "window_hours": windowHours,
+            "posture": [
+                "mode": status["mode"] ?? "unknown",
+                "filter_running": status["filter_running"] ?? false,
+                "dns_proxy_running": status["dns_proxy_running"] ?? false,
+                "dns_upstream_mode": status["dns_upstream_mode"] ?? "unknown",
+                "dns_subscribed_domains": status["dns_subscribed_domains"] ?? 0,
+                "vpn": status["vpn"] ?? [:],
+                "warnings": postureWarnings
+            ],
+            "telemetry_db": telemetryDBSummaryDict(),
+            "anomalies": anomalies,
+            "top_outbound_processes": topOutboundProcesses,
+            "top_outbound_domains": topOutboundDomains,
+            "top_denied_processes": topDeniedProcesses,
+            "external_listening_sockets": listenerDicts,
+            "external_listening_socket_count": externalListeners.count,
+            "top_active_connections": activeTop
+        ]
     }
 
     func mcpDecideFlow(_ decision: FlowDecision) throws -> [String: Any] {

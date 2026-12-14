@@ -86,6 +86,11 @@ public struct ProcessIdentity: Codable, Equatable, Hashable, Sendable {
     public var parentName: String?
     public var responsiblePath: String?
     public var commandLine: String?
+    public var uid: UInt32?
+    /// Full process ancestry chain from root/launchd down to immediate parent (max 8 hops).
+    public var ancestry: [String]?
+    /// Cached SHA-256 of the executable binary on disk (for drift / tamper detection).
+    public var binarySHA256: String?
 
     public init(
         pid: Int32,
@@ -100,7 +105,10 @@ public struct ProcessIdentity: Codable, Equatable, Hashable, Sendable {
         parentPath: String? = nil,
         parentName: String? = nil,
         responsiblePath: String? = nil,
-        commandLine: String? = nil
+        commandLine: String? = nil,
+        uid: UInt32? = nil,
+        ancestry: [String]? = nil,
+        binarySHA256: String? = nil
     ) {
         self.pid = pid
         self.path = path
@@ -115,6 +123,29 @@ public struct ProcessIdentity: Codable, Equatable, Hashable, Sendable {
         self.parentName = parentName
         self.responsiblePath = responsiblePath
         self.commandLine = commandLine
+        self.uid = uid
+        self.ancestry = ancestry
+        self.binarySHA256 = binarySHA256
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.pid = try c.decode(Int32.self, forKey: .pid)
+        self.path = try c.decode(String.self, forKey: .path)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.bundleID = try c.decodeIfPresent(String.self, forKey: .bundleID)
+        self.signingID = try c.decodeIfPresent(String.self, forKey: .signingID)
+        self.teamID = try c.decodeIfPresent(String.self, forKey: .teamID)
+        self.isPlatformBinary = try c.decodeIfPresent(Bool.self, forKey: .isPlatformBinary) ?? false
+        self.isAdHocSigned = try c.decodeIfPresent(Bool.self, forKey: .isAdHocSigned) ?? false
+        self.parentPID = try c.decodeIfPresent(Int32.self, forKey: .parentPID)
+        self.parentPath = try c.decodeIfPresent(String.self, forKey: .parentPath)
+        self.parentName = try c.decodeIfPresent(String.self, forKey: .parentName)
+        self.responsiblePath = try c.decodeIfPresent(String.self, forKey: .responsiblePath)
+        self.commandLine = try c.decodeIfPresent(String.self, forKey: .commandLine)
+        self.uid = try c.decodeIfPresent(UInt32.self, forKey: .uid)
+        self.ancestry = try c.decodeIfPresent([String].self, forKey: .ancestry)
+        self.binarySHA256 = try c.decodeIfPresent(String.self, forKey: .binarySHA256)
     }
 
     /// Stable grouping key for deduplicating concurrent pending flows and building rules.
@@ -440,41 +471,128 @@ public struct PendingFlow: Codable, Equatable, Identifiable, Sendable {
 
 public struct ConnectionEvent: Codable, Equatable, Identifiable, Sendable {
     public var id: UUID
+    public var flowID: UUID?
     public var timestamp: Date
+    public var closedAt: Date?
+    public var durationMs: Int64?
     public var process: ProcessIdentity
+    public var direction: String
+    public var localPort: UInt16?
     public var remoteIP: String
     public var remoteHostname: String?
     public var hostnameSource: String?
+    public var dnsCorrelated: String?
     public var remotePort: UInt16
     public var networkProtocol: String
     public var action: String
     public var matchedRuleID: UUID?
     public var reason: String?
+    public var state: String
+    public var viaVPN: Bool
+    public var bytesOut: Int64
+    public var bytesIn: Int64
+    public var tlsVersion: String?
+    public var tlsALPN: String?
+    public var ja4: String?
+    public var httpMethod: String?
+    public var httpPath: String?
+    public var httpUserAgent: String?
+    public var protocolHint: String?
+    public var protocolBanner: String?
 
     public init(
         id: UUID = UUID(),
+        flowID: UUID? = nil,
         timestamp: Date = Date(),
+        closedAt: Date? = nil,
+        durationMs: Int64? = nil,
         process: ProcessIdentity,
+        direction: String = "outbound",
+        localPort: UInt16? = nil,
         remoteIP: String,
         remoteHostname: String? = nil,
         hostnameSource: String? = nil,
+        dnsCorrelated: String? = nil,
         remotePort: UInt16,
         networkProtocol: String,
         action: String,
         matchedRuleID: UUID? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        state: String = "recorded",
+        viaVPN: Bool = false,
+        bytesOut: Int64 = 0,
+        bytesIn: Int64 = 0,
+        tlsVersion: String? = nil,
+        tlsALPN: String? = nil,
+        ja4: String? = nil,
+        httpMethod: String? = nil,
+        httpPath: String? = nil,
+        httpUserAgent: String? = nil,
+        protocolHint: String? = nil,
+        protocolBanner: String? = nil
     ) {
         self.id = id
+        self.flowID = flowID
         self.timestamp = timestamp
+        self.closedAt = closedAt
+        self.durationMs = durationMs
         self.process = process
+        self.direction = direction
+        self.localPort = localPort
         self.remoteIP = remoteIP
         self.remoteHostname = remoteHostname
         self.hostnameSource = hostnameSource
+        self.dnsCorrelated = dnsCorrelated
         self.remotePort = remotePort
         self.networkProtocol = networkProtocol
         self.action = action
         self.matchedRuleID = matchedRuleID
         self.reason = reason
+        self.state = state
+        self.viaVPN = viaVPN
+        self.bytesOut = bytesOut
+        self.bytesIn = bytesIn
+        self.tlsVersion = tlsVersion
+        self.tlsALPN = tlsALPN
+        self.ja4 = ja4
+        self.httpMethod = httpMethod
+        self.httpPath = httpPath
+        self.httpUserAgent = httpUserAgent
+        self.protocolHint = protocolHint
+        self.protocolBanner = protocolBanner
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.flowID = try c.decodeIfPresent(UUID.self, forKey: .flowID)
+        self.timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        self.closedAt = try c.decodeIfPresent(Date.self, forKey: .closedAt)
+        self.durationMs = try c.decodeIfPresent(Int64.self, forKey: .durationMs)
+        self.process = try c.decode(ProcessIdentity.self, forKey: .process)
+        self.direction = try c.decodeIfPresent(String.self, forKey: .direction) ?? "outbound"
+        self.localPort = try c.decodeIfPresent(UInt16.self, forKey: .localPort)
+        self.remoteIP = try c.decode(String.self, forKey: .remoteIP)
+        self.remoteHostname = try c.decodeIfPresent(String.self, forKey: .remoteHostname)
+        self.hostnameSource = try c.decodeIfPresent(String.self, forKey: .hostnameSource)
+        self.dnsCorrelated = try c.decodeIfPresent(String.self, forKey: .dnsCorrelated)
+        self.remotePort = try c.decode(UInt16.self, forKey: .remotePort)
+        self.networkProtocol = try c.decode(String.self, forKey: .networkProtocol)
+        self.action = try c.decode(String.self, forKey: .action)
+        self.matchedRuleID = try c.decodeIfPresent(UUID.self, forKey: .matchedRuleID)
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        self.state = try c.decodeIfPresent(String.self, forKey: .state) ?? "recorded"
+        self.viaVPN = try c.decodeIfPresent(Bool.self, forKey: .viaVPN) ?? false
+        self.bytesOut = try c.decodeIfPresent(Int64.self, forKey: .bytesOut) ?? 0
+        self.bytesIn = try c.decodeIfPresent(Int64.self, forKey: .bytesIn) ?? 0
+        self.tlsVersion = try c.decodeIfPresent(String.self, forKey: .tlsVersion)
+        self.tlsALPN = try c.decodeIfPresent(String.self, forKey: .tlsALPN)
+        self.ja4 = try c.decodeIfPresent(String.self, forKey: .ja4)
+        self.httpMethod = try c.decodeIfPresent(String.self, forKey: .httpMethod)
+        self.httpPath = try c.decodeIfPresent(String.self, forKey: .httpPath)
+        self.httpUserAgent = try c.decodeIfPresent(String.self, forKey: .httpUserAgent)
+        self.protocolHint = try c.decodeIfPresent(String.self, forKey: .protocolHint)
+        self.protocolBanner = try c.decodeIfPresent(String.self, forKey: .protocolBanner)
     }
 }
 
@@ -485,9 +603,17 @@ public struct DNSLogEntry: Codable, Equatable, Identifiable, Sendable {
     public var queryType: String
     public var process: ProcessIdentity?
     public var action: String
+    public var rcode: String?
     public var upstream: String?
     public var resolvedIPs: [String]
+    public var cnames: [String]?
+    public var minTTL: UInt32?
     public var latencyMs: Double
+    public var queryBytes: Int?
+    public var responseBytes: Int?
+    public var subdomainEntropy: Double?
+    public var maxLabelLength: Int?
+    public var labelCount: Int?
 
     public init(
         id: UUID = UUID(),
@@ -496,9 +622,17 @@ public struct DNSLogEntry: Codable, Equatable, Identifiable, Sendable {
         queryType: String,
         process: ProcessIdentity? = nil,
         action: String,
+        rcode: String? = nil,
         upstream: String? = nil,
         resolvedIPs: [String] = [],
-        latencyMs: Double = 0
+        cnames: [String]? = nil,
+        minTTL: UInt32? = nil,
+        latencyMs: Double = 0,
+        queryBytes: Int? = nil,
+        responseBytes: Int? = nil,
+        subdomainEntropy: Double? = nil,
+        maxLabelLength: Int? = nil,
+        labelCount: Int? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -506,9 +640,190 @@ public struct DNSLogEntry: Codable, Equatable, Identifiable, Sendable {
         self.queryType = queryType
         self.process = process
         self.action = action
+        self.rcode = rcode
         self.upstream = upstream
         self.resolvedIPs = resolvedIPs
+        self.cnames = cnames
+        self.minTTL = minTTL
         self.latencyMs = latencyMs
+        self.queryBytes = queryBytes
+        self.responseBytes = responseBytes
+        self.subdomainEntropy = subdomainEntropy
+        self.maxLabelLength = maxLabelLength
+        self.labelCount = labelCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.timestamp = try c.decodeIfPresent(Date.self, forKey: .timestamp) ?? Date()
+        self.domain = try c.decode(String.self, forKey: .domain)
+        self.queryType = try c.decode(String.self, forKey: .queryType)
+        self.process = try c.decodeIfPresent(ProcessIdentity.self, forKey: .process)
+        self.action = try c.decode(String.self, forKey: .action)
+        self.rcode = try c.decodeIfPresent(String.self, forKey: .rcode)
+        self.upstream = try c.decodeIfPresent(String.self, forKey: .upstream)
+        self.resolvedIPs = try c.decodeIfPresent([String].self, forKey: .resolvedIPs) ?? []
+        self.cnames = try c.decodeIfPresent([String].self, forKey: .cnames)
+        self.minTTL = try c.decodeIfPresent(UInt32.self, forKey: .minTTL)
+        self.latencyMs = try c.decodeIfPresent(Double.self, forKey: .latencyMs) ?? 0
+        self.queryBytes = try c.decodeIfPresent(Int.self, forKey: .queryBytes)
+        self.responseBytes = try c.decodeIfPresent(Int.self, forKey: .responseBytes)
+        self.subdomainEntropy = try c.decodeIfPresent(Double.self, forKey: .subdomainEntropy)
+        self.maxLabelLength = try c.decodeIfPresent(Int.self, forKey: .maxLabelLength)
+        self.labelCount = try c.decodeIfPresent(Int.self, forKey: .labelCount)
+    }
+}
+
+public struct FlowReportUpdate: Codable, Equatable, Sendable {
+    public var flowID: UUID
+    public var bytesOut: Int64
+    public var bytesIn: Int64
+    public var durationMs: Int64
+    public var closed: Bool
+    public var timestamp: Date
+
+    public init(
+        flowID: UUID,
+        bytesOut: Int64,
+        bytesIn: Int64,
+        durationMs: Int64,
+        closed: Bool,
+        timestamp: Date = Date()
+    ) {
+        self.flowID = flowID
+        self.bytesOut = bytesOut
+        self.bytesIn = bytesIn
+        self.durationMs = durationMs
+        self.closed = closed
+        self.timestamp = timestamp
+    }
+}
+
+public struct TelemetryBatch: Codable, Sendable {
+    public var connections: [ConnectionEvent]
+    public var flowUpdates: [FlowReportUpdate]
+    public var dnsEntries: [DNSLogEntry]
+    public var droppedConnections: Int
+    public var droppedDNS: Int
+
+    public init(
+        connections: [ConnectionEvent] = [],
+        flowUpdates: [FlowReportUpdate] = [],
+        dnsEntries: [DNSLogEntry] = [],
+        droppedConnections: Int = 0,
+        droppedDNS: Int = 0
+    ) {
+        self.connections = connections
+        self.flowUpdates = flowUpdates
+        self.dnsEntries = dnsEntries
+        self.droppedConnections = droppedConnections
+        self.droppedDNS = droppedDNS
+    }
+
+    public var isEmpty: Bool {
+        connections.isEmpty && flowUpdates.isEmpty && dnsEntries.isEmpty
+    }
+}
+
+public struct ActiveFlowSnapshot: Codable, Equatable, Sendable {
+    public var flowID: UUID
+    public var startedAt: Date
+    public var lastUpdatedAt: Date
+    public var durationMs: Int64
+    public var process: ProcessIdentity
+    public var direction: String
+    public var localPort: UInt16?
+    public var remoteIP: String
+    public var remoteHostname: String?
+    public var remotePort: UInt16
+    public var networkProtocol: String
+    public var bytesOut: Int64
+    public var bytesIn: Int64
+    public var ja4: String?
+    public var protocolHint: String?
+    public var viaVPN: Bool
+
+    public init(
+        flowID: UUID,
+        startedAt: Date,
+        lastUpdatedAt: Date,
+        durationMs: Int64,
+        process: ProcessIdentity,
+        direction: String = "outbound",
+        localPort: UInt16? = nil,
+        remoteIP: String,
+        remoteHostname: String? = nil,
+        remotePort: UInt16,
+        networkProtocol: String,
+        bytesOut: Int64 = 0,
+        bytesIn: Int64 = 0,
+        ja4: String? = nil,
+        protocolHint: String? = nil,
+        viaVPN: Bool = false
+    ) {
+        self.flowID = flowID
+        self.startedAt = startedAt
+        self.lastUpdatedAt = lastUpdatedAt
+        self.durationMs = durationMs
+        self.process = process
+        self.direction = direction
+        self.localPort = localPort
+        self.remoteIP = remoteIP
+        self.remoteHostname = remoteHostname
+        self.remotePort = remotePort
+        self.networkProtocol = networkProtocol
+        self.bytesOut = bytesOut
+        self.bytesIn = bytesIn
+        self.ja4 = ja4
+        self.protocolHint = protocolHint
+        self.viaVPN = viaVPN
+    }
+}
+
+public struct ListeningSocketInfo: Codable, Equatable, Sendable {
+    public var pid: Int32
+    public var processName: String
+    public var processPath: String
+    public var signingID: String?
+    public var teamID: String?
+    public var isPlatformBinary: Bool
+    public var isAdHocSigned: Bool
+    public var uid: UInt32?
+    public var networkProtocol: String
+    public var localAddress: String
+    public var localPort: UInt16
+    public var isLoopback: Bool
+    public var isWildcardBind: Bool
+
+    public init(
+        pid: Int32,
+        processName: String,
+        processPath: String,
+        signingID: String? = nil,
+        teamID: String? = nil,
+        isPlatformBinary: Bool = false,
+        isAdHocSigned: Bool = false,
+        uid: UInt32? = nil,
+        networkProtocol: String,
+        localAddress: String,
+        localPort: UInt16,
+        isLoopback: Bool,
+        isWildcardBind: Bool
+    ) {
+        self.pid = pid
+        self.processName = processName
+        self.processPath = processPath
+        self.signingID = signingID
+        self.teamID = teamID
+        self.isPlatformBinary = isPlatformBinary
+        self.isAdHocSigned = isAdHocSigned
+        self.uid = uid
+        self.networkProtocol = networkProtocol
+        self.localAddress = localAddress
+        self.localPort = localPort
+        self.isLoopback = isLoopback
+        self.isWildcardBind = isWildcardBind
     }
 }
 
@@ -551,6 +866,9 @@ public struct ExtensionStats: Codable, Equatable, Sendable {
     public var dnsCacheEntries: Int
     public var filterRunning: Bool
     public var dnsProxyRunning: Bool
+    public var totalBytesOut: Int64
+    public var totalBytesIn: Int64
+    public var activeFlowCount: Int
 
     public init(
         totalAllowed: Int = 0,
@@ -562,7 +880,10 @@ public struct ExtensionStats: Codable, Equatable, Sendable {
         activePendingCount: Int = 0,
         dnsCacheEntries: Int = 0,
         filterRunning: Bool = false,
-        dnsProxyRunning: Bool = false
+        dnsProxyRunning: Bool = false,
+        totalBytesOut: Int64 = 0,
+        totalBytesIn: Int64 = 0,
+        activeFlowCount: Int = 0
     ) {
         self.totalAllowed = totalAllowed
         self.totalDenied = totalDenied
@@ -574,6 +895,26 @@ public struct ExtensionStats: Codable, Equatable, Sendable {
         self.dnsCacheEntries = dnsCacheEntries
         self.filterRunning = filterRunning
         self.dnsProxyRunning = dnsProxyRunning
+        self.totalBytesOut = totalBytesOut
+        self.totalBytesIn = totalBytesIn
+        self.activeFlowCount = activeFlowCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.totalAllowed = try c.decodeIfPresent(Int.self, forKey: .totalAllowed) ?? 0
+        self.totalDenied = try c.decodeIfPresent(Int.self, forKey: .totalDenied) ?? 0
+        self.totalPaused = try c.decodeIfPresent(Int.self, forKey: .totalPaused) ?? 0
+        self.totalTimedOut = try c.decodeIfPresent(Int.self, forKey: .totalTimedOut) ?? 0
+        self.totalDNSQueries = try c.decodeIfPresent(Int.self, forKey: .totalDNSQueries) ?? 0
+        self.totalDNSBlocked = try c.decodeIfPresent(Int.self, forKey: .totalDNSBlocked) ?? 0
+        self.activePendingCount = try c.decodeIfPresent(Int.self, forKey: .activePendingCount) ?? 0
+        self.dnsCacheEntries = try c.decodeIfPresent(Int.self, forKey: .dnsCacheEntries) ?? 0
+        self.filterRunning = try c.decodeIfPresent(Bool.self, forKey: .filterRunning) ?? false
+        self.dnsProxyRunning = try c.decodeIfPresent(Bool.self, forKey: .dnsProxyRunning) ?? false
+        self.totalBytesOut = try c.decodeIfPresent(Int64.self, forKey: .totalBytesOut) ?? 0
+        self.totalBytesIn = try c.decodeIfPresent(Int64.self, forKey: .totalBytesIn) ?? 0
+        self.activeFlowCount = try c.decodeIfPresent(Int.self, forKey: .activeFlowCount) ?? 0
     }
 }
 

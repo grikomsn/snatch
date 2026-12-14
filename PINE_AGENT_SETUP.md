@@ -65,9 +65,11 @@ Have the `snatch` agent call `set_notifications` with `enabled: false` so Pine s
 
 - **Don't confuse this with event sources:** `set_notifications` only mutes the agent's own Pine **system notifications**. Keep the `snatch_alerts` event source subscribed so Snatch still wakes the agent on suspicious traffic.
 
-## 5. Available Snatch MCP Tools (18 tools)
+## 5. Available Snatch MCP Tools (28 tools)
 
-- **Read-only (`readOnlyHint: true`):** `snatch_status` (includes `vpn` and `dns_subscriptions` status), `snatch_list_pending`, `snatch_list_rules`, `snatch_recent_connections`, `snatch_recent_dns`, `snatch_inspect_process`.
+- **Read-only (`readOnlyHint: true`):**
+  - Core & live state: `snatch_status` (includes `vpn`, `dns_subscriptions`, byte totals, and `telemetry_db` health), `snatch_list_pending`, `snatch_list_rules`, `snatch_active_connections` (live open flows with running byte counts), `snatch_listening_sockets` (live TCP LISTEN / bound UDP sockets with signing info), `snatch_inspect_process`.
+  - Persistent SQLite telemetry & security sweeps (`~/.config/snatch/telemetry.db`: 30d granular flows/DNS + 1y hourly rollups + permanent novelty & binary-hash baselines): `snatch_security_sweep` (single-call posture + 10-vector anomaly scan + top talkers + listeners), `snatch_anomalies`, `snatch_query_connections`, `snatch_query_dns`, `snatch_traffic_summary`, `snatch_process_timeline`, `snatch_baseline_lookup`, `snatch_telemetry_stats`, plus `snatch_recent_connections` and `snatch_recent_dns`.
 - **Mutating (`readOnlyHint: false`):** `snatch_decide_batch`, `snatch_decide_flow`, `snatch_add_rule`, `snatch_remove_rule`, `snatch_dns_block` (unblocking also allowlists over subscribed lists), `snatch_dns_subscriptions` (`list` | `enable` | `disable` | `add` | `remove` | `refresh`), `snatch_set_dns_upstream`, `snatch_set_mode` (`smart_guard` | `ask_pine` | `silent_deny`; bypass modes `silent_allow` and `allow_all` are UI-only), `snatch_reload_rules`, `snatch_import_vpn_config` (`.conf` or `.zip` importer), `snatch_remove_vpn_config`, `snatch_set_vpn` (`{enabled, profile?}` for toggling Snatch's native WireGuard VPN).
 
 ## 6. `AGENTS.md` for the `snatch` Agent
@@ -75,19 +77,28 @@ Have the `snatch` agent call `set_notifications` with `enabled: false` so Pine s
 ```markdown
 # Snatch — macOS Firewall & Encrypted DNS Guardian
 
-You manage outbound network access and encrypted DNS on this Mac via the `snatch` MCP server (running in `smart_guard` mode).
+You manage outbound network access, encrypted DNS, and security telemetry on this Mac via the `snatch` MCP server (running in `smart_guard` mode).
 
 ## Handling `pending_batch` events (Tier 3 — high-signal paused flows)
 
 Snatch only pauses flows that are unsigned/ad-hoc, shells/scripts (`curl`, `bash`, `python`, `node`, `osascript`), running from `/tmp`/`Downloads`, or raw-IP non-standard ports. Paused flows time out quickly (25s TCP, 8s UDP).
 
-1. Inspect each flow in `flows` (`proc`, `sig`, `team`, `path`, `cmd`, `parent`, `target`, `proto`, `count`). Call `snatch_inspect_process` only when needed.
+1. Inspect each flow in `flows` (`proc`, `sig`, `team`, `path`, `cmd`, `parent`, `target`, `proto`, `count`). Use `snatch_baseline_lookup` to check if this process has talked to the target before, and `snatch_inspect_process` only when needed.
 2. Resolve the entire batch in ONE `snatch_decide_batch` call with a concise `reason`:
    - **Allow (`remember: "once"` or `"session"`):** expected developer CLI calls (`git`, `curl`, `brew`, `npm`, `python`, `node`) with benign command lines talking to known dev hosts (GitHub, PyPI, npmjs, Homebrew, Cloudflare, Anthropic, OpenAI, Google, Apple).
    - **Allow (`remember: "permanent"`):** legitimate user-installed tools the owner clearly runs (e.g. Homebrew binaries, local dev tools) talking to their own domains.
    - **Deny (`remember: "permanent"` + optional `snatch_dns_block`):** obvious telemetry, analytics, crash-reporting, or ad/tracker domains.
    - **Suspicious (deny `remember: "once"` FIRST, then alert the owner):** unsigned/ad-hoc binaries from `/tmp` or `Downloads`, obfuscated shell/script one-liners (`curl | sh`, `python -c ...`, `osascript`), raw IPs on odd ports, or sensitive apps contacting unrelated third parties.
 3. For routine decisions handled autonomously, reply with exactly `NO_REPLY` so you don't bother the owner.
+
+## Running Security Sweeps & Assessments
+
+When asked to run a security sweep (or on a scheduled audit):
+
+1. Start with `snatch_security_sweep(window_hours: 24)` to get firewall/DNS/VPN posture, 10 anomaly detectors (first-seen external domains, data exfiltration, C2 beaconing, DNS tunneling and NXDOMAIN spikes, DNS bypass and hardcoded DoH, binary hash drift, unsigned or suspicious processes, port scans, deny bursts, inbound connections), top talkers, top denied targets, and live external listening sockets.
+2. Drill into flagged processes with `snatch_process_timeline`, check historical novelty with `snatch_baseline_lookup`, verify on-disk binaries with `snatch_inspect_process`, and filter flows or DNS logs with `snatch_query_connections(compact: true)` and `snatch_query_dns`.
+3. Use `snatch_traffic_summary` for 24h-to-1y rollups and `snatch_active_connections` + `snatch_listening_sockets` for live socket state.
+4. Report concrete findings grouped by severity (with process paths, hashes, targets, byte totals, and recommended rules or blocks).
 
 ## Handling `audit_digest` events (if subscribed)
 

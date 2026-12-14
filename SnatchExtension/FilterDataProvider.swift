@@ -7,6 +7,7 @@ import os.log
 /// context stays registered in peekContexts (all access under peekQueue).
 private final class PeekFlowContext {
     let process: ProcessIdentity
+    let localPort: UInt16?
     let remoteIP: String
     let remotePort: UInt16
     let networkProtocol: String
@@ -14,8 +15,15 @@ private final class PeekFlowContext {
     var buffer = Data()
     var chunkCount = 0
 
-    init(process: ProcessIdentity, remoteIP: String, remotePort: UInt16, networkProtocol: String) {
+    init(
+        process: ProcessIdentity,
+        localPort: UInt16?,
+        remoteIP: String,
+        remotePort: UInt16,
+        networkProtocol: String
+    ) {
         self.process = process
+        self.localPort = localPort
         self.remoteIP = remoteIP
         self.remotePort = remotePort
         self.networkProtocol = networkProtocol
@@ -36,15 +44,28 @@ final class FilterDataProvider: NEFilterDataProvider {
             protocol: .any,
             direction: .outbound
         )
-        let filterRule = NEFilterRule(networkRule: outboundAny, action: .filterData)
-        let settings = NEFilterSettings(rules: [filterRule], defaultAction: .allow)
+        let inboundAny = NENetworkRule(
+            remoteNetworkEndpoint: nil,
+            remotePrefix: 0,
+            localNetworkEndpoint: nil,
+            localPrefix: 0,
+            protocol: .any,
+            direction: .inbound
+        )
+        let settings = NEFilterSettings(
+            rules: [
+                NEFilterRule(networkRule: outboundAny, action: .filterData),
+                NEFilterRule(networkRule: inboundAny, action: .filterData)
+            ],
+            defaultAction: .allow
+        )
 
         apply(settings) { [weak self] error in
             if let error {
                 self?.logger.error("Failed to apply filter settings: \(error.localizedDescription, privacy: .public)")
             } else {
                 ExtensionCore.shared.setFilterRunning(true)
-                self?.logger.info("Snatch FilterDataProvider started")
+                self?.logger.info("Snatch FilterDataProvider started (outbound + inbound telemetry)")
             }
             completionHandler(error)
         }
@@ -54,13 +75,26 @@ final class FilterDataProvider: NEFilterDataProvider {
         logger.info("Snatch FilterDataProvider stopping (reason=\(reason.rawValue))")
         ExtensionCore.shared.setFilterRunning(false)
         ExtensionCore.shared.cancelAllPending(fallback: .allow)
+        ExtensionCore.shared.clearActiveFlows()
         peekQueue.sync { peekContexts.removeAll() }
         completionHandler()
     }
 
+    override func handle(_ report: NEFilterReport) {
+        guard report.event == .statistics || report.event == .flowClosed,
+              let socketFlow = report.flow as? NEFilterSocketFlow else {
+            return
+        }
+        ExtensionCore.shared.handleFlowReport(
+            flowID: socketFlow.identifier,
+            bytesOut: Int64(report.bytesOutboundCount),
+            bytesIn: Int64(report.bytesInboundCount),
+            closed: report.event == .flowClosed
+        )
+    }
+
     override func handleNewFlow(_ flow: NEFilterFlow) -> NEFilterNewFlowVerdict {
-        guard let socketFlow = flow as? NEFilterSocketFlow,
-              socketFlow.direction == .outbound else {
+        guard let socketFlow = flow as? NEFilterSocketFlow else {
             return .allow()
         }
 
@@ -69,6 +103,37 @@ final class FilterDataProvider: NEFilterDataProvider {
 
         // Immediate loopback fast path before any audit-token inspection
         if RuleEngine.isLoopbackIP(remoteIP) {
+            return .allow()
+        }
+
+        let localPort = extractLocalPort(from: socketFlow)
+
+        // Observe non-loopback inbound connections passively (never pause/drop inbound).
+        if socketFlow.direction == .inbound {
+            let process = ProcessInspector.inspect(
+                auditTokenData: socketFlow.sourceAppAuditToken,
+                responsibleTokenData: socketFlow.sourceProcessAuditToken
+            )
+            let event = makeConnectionEvent(
+                flowID: socketFlow.identifier,
+                process: process,
+                direction: "inbound",
+                localPort: localPort,
+                remoteIP: remoteIP,
+                remoteHostname: socketFlow.remoteHostname.flatMap { $0.isEmpty ? nil : RuleEngine.normalizeDomain($0) },
+                hostnameSource: socketFlow.remoteHostname?.isEmpty == false ? "flow" : nil,
+                remotePort: remotePort,
+                networkProtocol: proto,
+                action: "allowed",
+                matchedRuleID: nil,
+                reason: "inbound_observed",
+                fingerprint: nil
+            )
+            ExtensionCore.shared.recordConnection(event, trackActive: true)
+            return trackedAllowNewFlowVerdict()
+        }
+
+        guard socketFlow.direction == .outbound else {
             return .allow()
         }
 
@@ -124,40 +189,53 @@ final class FilterDataProvider: NEFilterDataProvider {
                 && compiledRules.hasApplicableDomainDenyRule(process: process)
 
             if !deferForDomainDeny {
-                if eval.reason != "loopback_fastpath" && eval.reason != "snatch_self" && eval.reason != "pine_control_plane" {
-                    ExtensionCore.shared.recordConnection(ConnectionEvent(
-                        process: process,
-                        remoteIP: remoteIP,
-                        remoteHostname: hostname,
-                        hostnameSource: hostnameSource,
-                        remotePort: remotePort,
-                        networkProtocol: proto,
-                        action: eval.action == .allow ? "allowed" : "denied",
-                        matchedRuleID: eval.matchedRule?.id,
-                        reason: eval.reason
-                    ))
+                if eval.reason == "loopback_fastpath" || eval.reason == "snatch_self" || eval.reason == "pine_control_plane" {
+                    return eval.action == .allow ? .allow() : .drop()
                 }
-                return eval.action == .allow ? .allow() : .drop()
+                let allowed = (eval.action == .allow)
+                let event = makeConnectionEvent(
+                    flowID: socketFlow.identifier,
+                    process: process,
+                    direction: "outbound",
+                    localPort: localPort,
+                    remoteIP: remoteIP,
+                    remoteHostname: hostname,
+                    hostnameSource: hostnameSource,
+                    remotePort: remotePort,
+                    networkProtocol: proto,
+                    action: allowed ? "allowed" : "denied",
+                    matchedRuleID: eval.matchedRule?.id,
+                    reason: eval.reason,
+                    fingerprint: nil
+                )
+                ExtensionCore.shared.recordConnection(event, trackActive: allowed)
+                return allowed ? trackedAllowNewFlowVerdict() : .drop()
             }
         }
 
         // Fail-open when in ask_pine mode with no Pine agent subscribed over SSE so the Mac never stalls.
         if config.mode == .askPine && !agentConnected {
-            ExtensionCore.shared.recordConnection(ConnectionEvent(
+            let event = makeConnectionEvent(
+                flowID: socketFlow.identifier,
                 process: process,
+                direction: "outbound",
+                localPort: localPort,
                 remoteIP: remoteIP,
                 remoteHostname: hostname,
                 hostnameSource: hostnameSource,
                 remotePort: remotePort,
                 networkProtocol: proto,
                 action: "allowed",
-                reason: "ask_pine_no_agent_connected"
-            ))
-            return .allow()
+                matchedRuleID: nil,
+                reason: "ask_pine_no_agent_connected",
+                fingerprint: nil
+            )
+            ExtensionCore.shared.recordConnection(event, trackActive: true)
+            return trackedAllowNewFlowVerdict()
         }
 
-        // Peek the first outbound chunk (TLS SNI / HTTP Host) when the hostname is
-        // unknown or only DNS-cache-attributed — unless peeking cannot alter the verdict.
+        // Peek the first outbound chunk (TLS ClientHello JA4/SNI, HTTP Host/Method/Path, or banner)
+        // when the hostname is unknown or only DNS-cache-attributed — unless peeking cannot alter the verdict.
         let shouldPeek: Bool
         if !needsPeek {
             shouldPeek = false
@@ -168,8 +246,6 @@ final class FilterDataProvider: NEFilterDataProvider {
             case .allowAll, .silentAllow, .silentDeny:
                 shouldPeek = false
             case .smartGuard, .askUser:
-                // If DNS already attributed a hostname and the flow is routine Tier-2
-                // even with hostname == nil, SNI cannot flip any rule or risk check.
                 let routineTier2 = hostname != nil
                     && RuleEngine.smartGuardSuspicionReason(
                         process: process,
@@ -186,6 +262,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         if shouldPeek {
             let ctx = PeekFlowContext(
                 process: process,
+                localPort: localPort,
                 remoteIP: remoteIP,
                 remotePort: remotePort,
                 networkProtocol: proto
@@ -205,6 +282,7 @@ final class FilterDataProvider: NEFilterDataProvider {
             agentConnected: agentConnected,
             hostConnected: hostConnected,
             process: process,
+            localPort: localPort,
             remoteIP: remoteIP,
             remoteHostname: hostname,
             hostnameSource: hostnameSource,
@@ -218,12 +296,10 @@ final class FilterDataProvider: NEFilterDataProvider {
         readBytesStartOffset offset: Int,
         readBytes: Data
     ) -> NEFilterDataVerdict {
-        // Single lock acquisition for lookup, accumulation, SNI/Host extraction, and
-        // unregistering once we have a hostname or hit the peek stop condition.
         enum PeekAction {
             case notTracking
             case continuePeeking
-            case ready(PeekFlowContext, hostname: String?, hostnameSource: String?)
+            case ready(PeekFlowContext, ProtocolFingerprint)
         }
 
         let action: PeekAction = peekQueue.sync {
@@ -234,17 +310,9 @@ final class FilterDataProvider: NEFilterDataProvider {
             ctx.buffer = PeekAccumulation.splicedBuffer(existing: ctx.buffer, chunk: readBytes, readOffset: offset)
             ctx.chunkCount += 1
 
-            var hostname: String?
-            var hostnameSource: String?
-            if let sni = TLSSNIParser.extractSNI(from: ctx.buffer) {
-                hostname = sni
-                hostnameSource = "tls_sni"
-            } else if let httpHost = HTTPHostParser.extractHost(from: ctx.buffer) {
-                hostname = httpHost
-                hostnameSource = "http_host"
-            }
+            let fp = ProtocolFingerprinter.inspect(ctx.buffer)
 
-            if hostname == nil && PeekAccumulation.shouldContinuePeeking(
+            if fp.hostname == nil && PeekAccumulation.shouldContinuePeeking(
                 buffer: ctx.buffer,
                 growth: ctx.buffer.count - before,
                 chunkCount: ctx.chunkCount
@@ -253,7 +321,7 @@ final class FilterDataProvider: NEFilterDataProvider {
             }
 
             peekContexts.removeValue(forKey: flow.identifier)
-            return .ready(ctx, hostname: hostname, hostnameSource: hostnameSource)
+            return .ready(ctx, fp)
         }
 
         switch action {
@@ -264,7 +332,9 @@ final class FilterDataProvider: NEFilterDataProvider {
                 passBytes: 0,
                 peekBytes: PeekAccumulation.maxPeekBytes
             )
-        case .ready(let ctx, var hostname, var hostnameSource):
+        case .ready(let ctx, let fp):
+            var hostname = fp.hostname
+            var hostnameSource = fp.hostnameSource
             if hostname == nil, let cached = ExtensionCore.shared.lookupDomain(forIP: ctx.remoteIP) {
                 hostname = cached
                 hostnameSource = "dns_cache"
@@ -274,33 +344,23 @@ final class FilterDataProvider: NEFilterDataProvider {
                 ctx: ctx,
                 hostname: hostname,
                 hostnameSource: hostnameSource,
+                fingerprint: fp,
                 allowPause: true
             )
         }
     }
 
     override func handleOutboundDataComplete(for flow: NEFilterFlow) -> NEFilterDataVerdict {
-        // Snapshot the buffer inside the same sync that unregisters the context,
-        // so a racing handleOutboundData call cannot mutate it while we read.
         let removed: (context: PeekFlowContext, buffer: Data)? = peekQueue.sync {
             guard let ctx = peekContexts.removeValue(forKey: flow.identifier) else { return nil }
             return (ctx, ctx.buffer)
         }
-        // A context still registered at complete time means outbound EOF arrived
-        // while we were still holding a partial TLS/HTTP header (passBytes: 0).
-        // Evaluate rules/mode instead of blindly allowing so denied/suspicious
-        // flows never slip through on half-close.
         if let removed, !removed.buffer.isEmpty {
             let ctx = removed.context
-            var hostname: String?
-            var hostnameSource: String?
-            if let sni = TLSSNIParser.extractSNI(from: removed.buffer) {
-                hostname = sni
-                hostnameSource = "tls_sni"
-            } else if let httpHost = HTTPHostParser.extractHost(from: removed.buffer) {
-                hostname = httpHost
-                hostnameSource = "http_host"
-            } else if let cached = ExtensionCore.shared.lookupDomain(forIP: ctx.remoteIP) {
+            let fp = ProtocolFingerprinter.inspect(removed.buffer)
+            var hostname = fp.hostname
+            var hostnameSource = fp.hostnameSource
+            if hostname == nil, let cached = ExtensionCore.shared.lookupDomain(forIP: ctx.remoteIP) {
                 hostname = cached
                 hostnameSource = "dns_cache"
             }
@@ -309,6 +369,7 @@ final class FilterDataProvider: NEFilterDataProvider {
                 ctx: ctx,
                 hostname: hostname,
                 hostnameSource: hostnameSource,
+                fingerprint: fp,
                 allowPause: false
             )
         }
@@ -320,6 +381,7 @@ final class FilterDataProvider: NEFilterDataProvider {
         ctx: PeekFlowContext,
         hostname: String?,
         hostnameSource: String?,
+        fingerprint: ProtocolFingerprint,
         allowPause: Bool
     ) -> NEFilterDataVerdict {
         let (config, compiledRules, agentConnected, hostConnected, controlPlane) = ExtensionCore.shared.currentPolicyState()
@@ -334,45 +396,63 @@ final class FilterDataProvider: NEFilterDataProvider {
             config: config,
             activeControlPlane: controlPlane
         ) {
-            ExtensionCore.shared.recordConnection(ConnectionEvent(
+            let allowed = (eval.action == .allow)
+            let event = makeConnectionEvent(
+                flowID: flow.identifier,
                 process: ctx.process,
+                direction: "outbound",
+                localPort: ctx.localPort,
                 remoteIP: ctx.remoteIP,
                 remoteHostname: hostname,
                 hostnameSource: hostnameSource,
                 remotePort: ctx.remotePort,
                 networkProtocol: ctx.networkProtocol,
-                action: eval.action == .allow ? "allowed" : "denied",
+                action: allowed ? "allowed" : "denied",
                 matchedRuleID: eval.matchedRule?.id,
-                reason: eval.reason
-            ))
-            return eval.action == .allow ? .allow() : .drop()
+                reason: eval.reason,
+                fingerprint: fingerprint
+            )
+            ExtensionCore.shared.recordConnection(event, trackActive: allowed)
+            return allowed ? trackedAllowDataVerdict() : .drop()
         }
 
         switch config.mode {
         case .allowAll, .silentAllow:
-            ExtensionCore.shared.recordConnection(ConnectionEvent(
+            let event = makeConnectionEvent(
+                flowID: flow.identifier,
                 process: ctx.process,
+                direction: "outbound",
+                localPort: ctx.localPort,
                 remoteIP: ctx.remoteIP,
                 remoteHostname: hostname,
                 hostnameSource: hostnameSource,
                 remotePort: ctx.remotePort,
                 networkProtocol: ctx.networkProtocol,
                 action: "allowed",
-                reason: "mode_\(config.mode.rawValue)"
-            ))
-            return .allow()
+                matchedRuleID: nil,
+                reason: "mode_\(config.mode.rawValue)",
+                fingerprint: fingerprint
+            )
+            ExtensionCore.shared.recordConnection(event, trackActive: true)
+            return trackedAllowDataVerdict()
 
         case .silentDeny:
-            ExtensionCore.shared.recordConnection(ConnectionEvent(
+            let event = makeConnectionEvent(
+                flowID: flow.identifier,
                 process: ctx.process,
+                direction: "outbound",
+                localPort: ctx.localPort,
                 remoteIP: ctx.remoteIP,
                 remoteHostname: hostname,
                 hostnameSource: hostnameSource,
                 remotePort: ctx.remotePort,
                 networkProtocol: ctx.networkProtocol,
                 action: "denied",
-                reason: "mode_silent_deny"
-            ))
+                matchedRuleID: nil,
+                reason: "mode_silent_deny",
+                fingerprint: fingerprint
+            )
+            ExtensionCore.shared.recordConnection(event, trackActive: false)
             return .drop()
 
         case .smartGuard:
@@ -383,29 +463,41 @@ final class FilterDataProvider: NEFilterDataProvider {
                 remotePort: ctx.remotePort
             ) {
                 guard agentConnected else {
-                    ExtensionCore.shared.recordConnection(ConnectionEvent(
+                    let event = makeConnectionEvent(
+                        flowID: flow.identifier,
                         process: ctx.process,
+                        direction: "outbound",
+                        localPort: ctx.localPort,
                         remoteIP: ctx.remoteIP,
                         remoteHostname: hostname,
                         hostnameSource: hostnameSource,
                         remotePort: ctx.remotePort,
                         networkProtocol: ctx.networkProtocol,
                         action: "allowed",
-                        reason: "smart_guard_no_agent:\(risk)"
-                    ))
-                    return .allow()
+                        matchedRuleID: nil,
+                        reason: "smart_guard_no_agent:\(risk)",
+                        fingerprint: fingerprint
+                    )
+                    ExtensionCore.shared.recordConnection(event, trackActive: true)
+                    return trackedAllowDataVerdict()
                 }
                 guard allowPause else {
-                    ExtensionCore.shared.recordConnection(ConnectionEvent(
+                    let event = makeConnectionEvent(
+                        flowID: flow.identifier,
                         process: ctx.process,
+                        direction: "outbound",
+                        localPort: ctx.localPort,
                         remoteIP: ctx.remoteIP,
                         remoteHostname: hostname,
                         hostnameSource: hostnameSource,
                         remotePort: ctx.remotePort,
                         networkProtocol: ctx.networkProtocol,
                         action: "denied",
-                        reason: "peek_incomplete:\(risk)"
-                    ))
+                        matchedRuleID: nil,
+                        reason: "peek_incomplete:\(risk)",
+                        fingerprint: fingerprint
+                    )
+                    ExtensionCore.shared.recordConnection(event, trackActive: false)
                     return .drop()
                 }
                 ExtensionCore.shared.enqueuePausedFlow(
@@ -422,17 +514,23 @@ final class FilterDataProvider: NEFilterDataProvider {
                 )
                 return .pause()
             } else {
-                ExtensionCore.shared.recordConnection(ConnectionEvent(
+                let event = makeConnectionEvent(
+                    flowID: flow.identifier,
                     process: ctx.process,
+                    direction: "outbound",
+                    localPort: ctx.localPort,
                     remoteIP: ctx.remoteIP,
                     remoteHostname: hostname,
                     hostnameSource: hostnameSource,
                     remotePort: ctx.remotePort,
                     networkProtocol: ctx.networkProtocol,
                     action: "allowed",
-                    reason: "smart_guard_tier2_audit"
-                ))
-                return .allow()
+                    matchedRuleID: nil,
+                    reason: "smart_guard_tier2_audit",
+                    fingerprint: fingerprint
+                )
+                ExtensionCore.shared.recordConnection(event, trackActive: true)
+                return trackedAllowDataVerdict()
             }
 
         case .askUser:
@@ -443,29 +541,41 @@ final class FilterDataProvider: NEFilterDataProvider {
                 remotePort: ctx.remotePort
             ) {
                 guard hostConnected else {
-                    ExtensionCore.shared.recordConnection(ConnectionEvent(
+                    let event = makeConnectionEvent(
+                        flowID: flow.identifier,
                         process: ctx.process,
+                        direction: "outbound",
+                        localPort: ctx.localPort,
                         remoteIP: ctx.remoteIP,
                         remoteHostname: hostname,
                         hostnameSource: hostnameSource,
                         remotePort: ctx.remotePort,
                         networkProtocol: ctx.networkProtocol,
                         action: "allowed",
-                        reason: "ask_user_no_host:\(risk)"
-                    ))
-                    return .allow()
+                        matchedRuleID: nil,
+                        reason: "ask_user_no_host:\(risk)",
+                        fingerprint: fingerprint
+                    )
+                    ExtensionCore.shared.recordConnection(event, trackActive: true)
+                    return trackedAllowDataVerdict()
                 }
                 guard allowPause else {
-                    ExtensionCore.shared.recordConnection(ConnectionEvent(
+                    let event = makeConnectionEvent(
+                        flowID: flow.identifier,
                         process: ctx.process,
+                        direction: "outbound",
+                        localPort: ctx.localPort,
                         remoteIP: ctx.remoteIP,
                         remoteHostname: hostname,
                         hostnameSource: hostnameSource,
                         remotePort: ctx.remotePort,
                         networkProtocol: ctx.networkProtocol,
                         action: "denied",
-                        reason: "peek_incomplete:\(risk)"
-                    ))
+                        matchedRuleID: nil,
+                        reason: "peek_incomplete:\(risk)",
+                        fingerprint: fingerprint
+                    )
+                    ExtensionCore.shared.recordConnection(event, trackActive: false)
                     return .drop()
                 }
                 ExtensionCore.shared.enqueuePausedFlow(
@@ -482,44 +592,62 @@ final class FilterDataProvider: NEFilterDataProvider {
                 )
                 return .pause()
             } else {
-                ExtensionCore.shared.recordConnection(ConnectionEvent(
+                let event = makeConnectionEvent(
+                    flowID: flow.identifier,
                     process: ctx.process,
+                    direction: "outbound",
+                    localPort: ctx.localPort,
                     remoteIP: ctx.remoteIP,
                     remoteHostname: hostname,
                     hostnameSource: hostnameSource,
                     remotePort: ctx.remotePort,
                     networkProtocol: ctx.networkProtocol,
                     action: "allowed",
-                    reason: "ask_user_tier2_allow"
-                ))
-                return .allow()
+                    matchedRuleID: nil,
+                    reason: "ask_user_tier2_allow",
+                    fingerprint: fingerprint
+                )
+                ExtensionCore.shared.recordConnection(event, trackActive: true)
+                return trackedAllowDataVerdict()
             }
 
         case .askPine:
             guard agentConnected else {
-                ExtensionCore.shared.recordConnection(ConnectionEvent(
+                let event = makeConnectionEvent(
+                    flowID: flow.identifier,
                     process: ctx.process,
+                    direction: "outbound",
+                    localPort: ctx.localPort,
                     remoteIP: ctx.remoteIP,
                     remoteHostname: hostname,
                     hostnameSource: hostnameSource,
                     remotePort: ctx.remotePort,
                     networkProtocol: ctx.networkProtocol,
                     action: "allowed",
-                    reason: "ask_pine_no_agent_connected"
-                ))
-                return .allow()
+                    matchedRuleID: nil,
+                    reason: "ask_pine_no_agent_connected",
+                    fingerprint: fingerprint
+                )
+                ExtensionCore.shared.recordConnection(event, trackActive: true)
+                return trackedAllowDataVerdict()
             }
             guard allowPause else {
-                ExtensionCore.shared.recordConnection(ConnectionEvent(
+                let event = makeConnectionEvent(
+                    flowID: flow.identifier,
                     process: ctx.process,
+                    direction: "outbound",
+                    localPort: ctx.localPort,
                     remoteIP: ctx.remoteIP,
                     remoteHostname: hostname,
                     hostnameSource: hostnameSource,
                     remotePort: ctx.remotePort,
                     networkProtocol: ctx.networkProtocol,
                     action: "denied",
-                    reason: "peek_incomplete"
-                ))
+                    matchedRuleID: nil,
+                    reason: "peek_incomplete",
+                    fingerprint: fingerprint
+                )
+                ExtensionCore.shared.recordConnection(event, trackActive: false)
                 return .drop()
             }
             ExtensionCore.shared.enqueuePausedFlow(
@@ -539,12 +667,78 @@ final class FilterDataProvider: NEFilterDataProvider {
 
     // MARK: - Helpers
 
+    private func trackedAllowNewFlowVerdict() -> NEFilterNewFlowVerdict {
+        let v = NEFilterNewFlowVerdict.allow()
+        v.shouldReport = true
+        v.statisticsReportFrequency = .low
+        return v
+    }
+
+    private func trackedAllowDataVerdict() -> NEFilterDataVerdict {
+        let v = NEFilterDataVerdict.allow()
+        v.shouldReport = true
+        v.statisticsReportFrequency = .low
+        return v
+    }
+
+    private func makeConnectionEvent(
+        flowID: UUID,
+        process: ProcessIdentity,
+        direction: String,
+        localPort: UInt16?,
+        remoteIP: String,
+        remoteHostname: String?,
+        hostnameSource: String?,
+        remotePort: UInt16,
+        networkProtocol: String,
+        action: String,
+        matchedRuleID: UUID?,
+        reason: String?,
+        fingerprint: ProtocolFingerprint?
+    ) -> ConnectionEvent {
+        let dnsCorrelated: String
+        if let src = hostnameSource, !src.isEmpty {
+            dnsCorrelated = src
+        } else if let host = remoteHostname, !host.isEmpty {
+            dnsCorrelated = "flow"
+        } else {
+            dnsCorrelated = "no_dns_raw_ip"
+        }
+
+        return ConnectionEvent(
+            flowID: flowID,
+            process: process,
+            direction: direction,
+            localPort: localPort,
+            remoteIP: remoteIP,
+            remoteHostname: remoteHostname,
+            hostnameSource: hostnameSource,
+            dnsCorrelated: dnsCorrelated,
+            remotePort: remotePort,
+            networkProtocol: networkProtocol,
+            action: action,
+            matchedRuleID: matchedRuleID,
+            reason: reason,
+            state: action.contains("allowed") ? "active" : "denied",
+            viaVPN: ExtensionCore.shared.isNativeVPNRunning && !RuleEngine.isPrivateOrLocalIP(remoteIP),
+            tlsVersion: fingerprint?.tls?.tlsVersion,
+            tlsALPN: fingerprint?.tls?.alpn,
+            ja4: fingerprint?.tls?.ja4,
+            httpMethod: fingerprint?.http?.method,
+            httpPath: fingerprint?.http?.path,
+            httpUserAgent: fingerprint?.http?.userAgent,
+            protocolHint: fingerprint?.protocolHint,
+            protocolBanner: fingerprint?.protocolBanner
+        )
+    }
+
     private func verdictForUnknownNewFlow(
         flow: NEFilterSocketFlow,
         mode: FirewallMode,
         agentConnected: Bool,
         hostConnected: Bool,
         process: ProcessIdentity,
+        localPort: UInt16?,
         remoteIP: String,
         remoteHostname: String?,
         hostnameSource: String?,
@@ -553,29 +747,41 @@ final class FilterDataProvider: NEFilterDataProvider {
     ) -> NEFilterNewFlowVerdict {
         switch mode {
         case .allowAll, .silentAllow:
-            ExtensionCore.shared.recordConnection(ConnectionEvent(
+            let event = makeConnectionEvent(
+                flowID: flow.identifier,
                 process: process,
+                direction: "outbound",
+                localPort: localPort,
                 remoteIP: remoteIP,
                 remoteHostname: remoteHostname,
                 hostnameSource: hostnameSource,
                 remotePort: remotePort,
                 networkProtocol: networkProtocol,
                 action: "allowed",
-                reason: "mode_\(mode.rawValue)"
-            ))
-            return .allow()
+                matchedRuleID: nil,
+                reason: "mode_\(mode.rawValue)",
+                fingerprint: nil
+            )
+            ExtensionCore.shared.recordConnection(event, trackActive: true)
+            return trackedAllowNewFlowVerdict()
 
         case .silentDeny:
-            ExtensionCore.shared.recordConnection(ConnectionEvent(
+            let event = makeConnectionEvent(
+                flowID: flow.identifier,
                 process: process,
+                direction: "outbound",
+                localPort: localPort,
                 remoteIP: remoteIP,
                 remoteHostname: remoteHostname,
                 hostnameSource: hostnameSource,
                 remotePort: remotePort,
                 networkProtocol: networkProtocol,
                 action: "denied",
-                reason: "mode_silent_deny"
-            ))
+                matchedRuleID: nil,
+                reason: "mode_silent_deny",
+                fingerprint: nil
+            )
+            ExtensionCore.shared.recordConnection(event, trackActive: false)
             return .drop()
 
         case .smartGuard:
@@ -586,17 +792,23 @@ final class FilterDataProvider: NEFilterDataProvider {
                 remotePort: remotePort
             ) {
                 guard agentConnected else {
-                    ExtensionCore.shared.recordConnection(ConnectionEvent(
+                    let event = makeConnectionEvent(
+                        flowID: flow.identifier,
                         process: process,
+                        direction: "outbound",
+                        localPort: localPort,
                         remoteIP: remoteIP,
                         remoteHostname: remoteHostname,
                         hostnameSource: hostnameSource,
                         remotePort: remotePort,
                         networkProtocol: networkProtocol,
                         action: "allowed",
-                        reason: "smart_guard_no_agent:\(risk)"
-                    ))
-                    return .allow()
+                        matchedRuleID: nil,
+                        reason: "smart_guard_no_agent:\(risk)",
+                        fingerprint: nil
+                    )
+                    ExtensionCore.shared.recordConnection(event, trackActive: true)
+                    return trackedAllowNewFlowVerdict()
                 }
                 ExtensionCore.shared.enqueuePausedFlow(
                     provider: self,
@@ -612,17 +824,23 @@ final class FilterDataProvider: NEFilterDataProvider {
                 )
                 return .pause()
             } else {
-                ExtensionCore.shared.recordConnection(ConnectionEvent(
+                let event = makeConnectionEvent(
+                    flowID: flow.identifier,
                     process: process,
+                    direction: "outbound",
+                    localPort: localPort,
                     remoteIP: remoteIP,
                     remoteHostname: remoteHostname,
                     hostnameSource: hostnameSource,
                     remotePort: remotePort,
                     networkProtocol: networkProtocol,
                     action: "allowed",
-                    reason: "smart_guard_tier2_audit"
-                ))
-                return .allow()
+                    matchedRuleID: nil,
+                    reason: "smart_guard_tier2_audit",
+                    fingerprint: nil
+                )
+                ExtensionCore.shared.recordConnection(event, trackActive: true)
+                return trackedAllowNewFlowVerdict()
             }
 
         case .askUser:
@@ -633,17 +851,23 @@ final class FilterDataProvider: NEFilterDataProvider {
                 remotePort: remotePort
             ) {
                 guard hostConnected else {
-                    ExtensionCore.shared.recordConnection(ConnectionEvent(
+                    let event = makeConnectionEvent(
+                        flowID: flow.identifier,
                         process: process,
+                        direction: "outbound",
+                        localPort: localPort,
                         remoteIP: remoteIP,
                         remoteHostname: remoteHostname,
                         hostnameSource: hostnameSource,
                         remotePort: remotePort,
                         networkProtocol: networkProtocol,
                         action: "allowed",
-                        reason: "ask_user_no_host:\(risk)"
-                    ))
-                    return .allow()
+                        matchedRuleID: nil,
+                        reason: "ask_user_no_host:\(risk)",
+                        fingerprint: nil
+                    )
+                    ExtensionCore.shared.recordConnection(event, trackActive: true)
+                    return trackedAllowNewFlowVerdict()
                 }
                 ExtensionCore.shared.enqueuePausedFlow(
                     provider: self,
@@ -659,32 +883,44 @@ final class FilterDataProvider: NEFilterDataProvider {
                 )
                 return .pause()
             } else {
-                ExtensionCore.shared.recordConnection(ConnectionEvent(
+                let event = makeConnectionEvent(
+                    flowID: flow.identifier,
                     process: process,
+                    direction: "outbound",
+                    localPort: localPort,
                     remoteIP: remoteIP,
                     remoteHostname: remoteHostname,
                     hostnameSource: hostnameSource,
                     remotePort: remotePort,
                     networkProtocol: networkProtocol,
                     action: "allowed",
-                    reason: "ask_user_tier2_allow"
-                ))
-                return .allow()
+                    matchedRuleID: nil,
+                    reason: "ask_user_tier2_allow",
+                    fingerprint: nil
+                )
+                ExtensionCore.shared.recordConnection(event, trackActive: true)
+                return trackedAllowNewFlowVerdict()
             }
 
         case .askPine:
             guard agentConnected else {
-                ExtensionCore.shared.recordConnection(ConnectionEvent(
+                let event = makeConnectionEvent(
+                    flowID: flow.identifier,
                     process: process,
+                    direction: "outbound",
+                    localPort: localPort,
                     remoteIP: remoteIP,
                     remoteHostname: remoteHostname,
                     hostnameSource: hostnameSource,
                     remotePort: remotePort,
                     networkProtocol: networkProtocol,
                     action: "allowed",
-                    reason: "ask_pine_no_agent_connected"
-                ))
-                return .allow()
+                    matchedRuleID: nil,
+                    reason: "ask_pine_no_agent_connected",
+                    fingerprint: nil
+                )
+                ExtensionCore.shared.recordConnection(event, trackActive: true)
+                return trackedAllowNewFlowVerdict()
             }
             ExtensionCore.shared.enqueuePausedFlow(
                 provider: self,
@@ -710,6 +946,16 @@ final class FilterDataProvider: NEFilterDataProvider {
             return (hostString(host), port.rawValue)
         default:
             return (endpoint.debugDescription, 0)
+        }
+    }
+
+    private func extractLocalPort(from flow: NEFilterSocketFlow) -> UInt16? {
+        guard let endpoint = flow.localFlowEndpoint else { return nil }
+        switch endpoint {
+        case .hostPort(_, let port):
+            return port.rawValue > 0 ? port.rawValue : nil
+        default:
+            return nil
         }
     }
 

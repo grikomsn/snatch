@@ -246,12 +246,22 @@ final class SnatchCoreTests: XCTestCase {
         let listResp = try XCTUnwrap(JSONSerialization.jsonObject(with: listRespData) as? [String: Any])
         let listResult = try XCTUnwrap(listResp["result"] as? [String: Any])
         let tools = try XCTUnwrap(listResult["tools"] as? [[String: Any]])
-        XCTAssertEqual(tools.count, 18)
+        XCTAssertEqual(tools.count, 28)
         let names = Set(tools.compactMap { $0["name"] as? String })
         XCTAssertTrue(names.contains("snatch_set_vpn"))
         XCTAssertTrue(names.contains("snatch_import_vpn_config"))
         XCTAssertTrue(names.contains("snatch_remove_vpn_config"))
         XCTAssertTrue(names.contains("snatch_dns_subscriptions"))
+        XCTAssertTrue(names.contains("snatch_security_sweep"))
+        XCTAssertTrue(names.contains("snatch_query_connections"))
+        XCTAssertTrue(names.contains("snatch_query_dns"))
+        XCTAssertTrue(names.contains("snatch_traffic_summary"))
+        XCTAssertTrue(names.contains("snatch_anomalies"))
+        XCTAssertTrue(names.contains("snatch_process_timeline"))
+        XCTAssertTrue(names.contains("snatch_active_connections"))
+        XCTAssertTrue(names.contains("snatch_listening_sockets"))
+        XCTAssertTrue(names.contains("snatch_baseline_lookup"))
+        XCTAssertTrue(names.contains("snatch_telemetry_stats"))
 
         // Notification returns nil (no JSON-RPC response)
         let notifReq = Data(#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.utf8)
@@ -1456,5 +1466,528 @@ final class SnatchCoreTests: XCTestCase {
         ))
         XCTAssertEqual(httpsResp[3] & 0x0F, 0) // NOERROR
         XCTAssertEqual(httpsResp[7], 0)        // ANCOUNT = 0
+    }
+
+    // MARK: - Rich Metadata Parsers (JA4, HTTP, ProtocolFingerprinter, DNS Metrics, Redaction)
+
+    func testTLSClientHelloJA4AndALPNExtraction() throws {
+        // Build a synthetic TLS 1.3 ClientHello with GREASE cipher/ext, SNI, ALPN("h2"), supported_versions(0x0304), sig_algs
+        var exts: [UInt8] = []
+        // GREASE extension 0x1a1a
+        exts.append(contentsOf: [0x1a, 0x1a, 0x00, 0x00])
+        // SNI: api.example.com
+        let hostBytes = Array("api.example.com".utf8)
+        let sniEntryLen = 1 + 2 + hostBytes.count
+        let sniListLen = sniEntryLen
+        let sniExtLen = 2 + sniListLen
+        exts.append(contentsOf: [0x00, 0x00, UInt8(sniExtLen >> 8), UInt8(sniExtLen & 0xFF)])
+        exts.append(contentsOf: [UInt8(sniListLen >> 8), UInt8(sniListLen & 0xFF)])
+        exts.append(0x00)
+        exts.append(contentsOf: [UInt8(hostBytes.count >> 8), UInt8(hostBytes.count & 0xFF)])
+        exts.append(contentsOf: hostBytes)
+        // ALPN: "h2"
+        exts.append(contentsOf: [0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 0x68, 0x32])
+        // supported_versions: GREASE 0x2a2a + TLS 1.3 (0x0304) + TLS 1.2 (0x0303)
+        exts.append(contentsOf: [0x00, 0x2b, 0x00, 0x07, 0x06, 0x2a, 0x2a, 0x03, 0x04, 0x03, 0x03])
+        // signature_algorithms: 0x0403, 0x0804
+        exts.append(contentsOf: [0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x04])
+        // ECH extension 0xfe0d
+        exts.append(contentsOf: [0xfe, 0x0d, 0x00, 0x02, 0x00, 0x00])
+
+        var body: [UInt8] = [0x03, 0x03] // legacy TLS 1.2
+        body.append(contentsOf: [UInt8](repeating: 0xAA, count: 32)) // random
+        body.append(0x00) // session ID len
+        // Ciphers: GREASE 0x0a0a + 0x1301 + 0x1302
+        body.append(contentsOf: [0x00, 0x06, 0x0a, 0x0a, 0x13, 0x01, 0x13, 0x02])
+        body.append(contentsOf: [0x01, 0x00]) // compression
+        body.append(contentsOf: [UInt8(exts.count >> 8), UInt8(exts.count & 0xFF)])
+        body.append(contentsOf: exts)
+
+        var handshake: [UInt8] = [0x01, UInt8((body.count >> 16) & 0xFF), UInt8((body.count >> 8) & 0xFF), UInt8(body.count & 0xFF)]
+        handshake.append(contentsOf: body)
+
+        var record: [UInt8] = [0x16, 0x03, 0x01, UInt8((handshake.count >> 8) & 0xFF), UInt8(handshake.count & 0xFF)]
+        record.append(contentsOf: handshake)
+
+        let meta = try XCTUnwrap(TLSSNIParser.parseClientHello(from: Data(record)))
+        XCTAssertEqual(meta.sni, "api.example.com")
+        XCTAssertEqual(meta.tlsVersion, "1.3")
+        XCTAssertEqual(meta.alpn, "h2")
+        XCTAssertEqual(meta.cipherCount, 2) // GREASE filtered
+        XCTAssertTrue(meta.hasECH)
+        XCTAssertTrue(meta.ja4.hasPrefix("t13d0205h2_"))
+        XCTAssertEqual(meta.ja4.split(separator: "_").count, 3)
+
+        let fp = ProtocolFingerprinter.inspect(Data(record))
+        XCTAssertEqual(fp.protocolHint, "tls")
+        XCTAssertEqual(fp.hostname, "api.example.com")
+        XCTAssertEqual(fp.tls?.ja4, meta.ja4)
+    }
+
+    func testHTTPRequestMetadataStripsQueryAndIgnoresSecrets() throws {
+        let req = """
+        POST /v1/upload?api_key=supersecret123&token=xyz#frag HTTP/1.1\r
+        Host: drop.example.org:8080\r
+        Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret\r
+        Cookie: session=topsecret\r
+        User-Agent: CustomUploader/1.0\r
+        Content-Length: 4096\r
+        \r
+        secret-body-data
+        """
+        let meta = try XCTUnwrap(HTTPHostParser.parseRequest(from: Data(req.utf8)))
+        XCTAssertEqual(meta.host, "drop.example.org")
+        XCTAssertEqual(meta.method, "POST")
+        XCTAssertEqual(meta.path, "/v1/upload") // query & fragment stripped
+        XCTAssertEqual(meta.userAgent, "CustomUploader/1.0")
+        XCTAssertEqual(meta.contentLength, 4096)
+
+        // SSH banner & SOCKS5 fingerprinting
+        let sshFP = ProtocolFingerprinter.inspect(Data("SSH-2.0-OpenSSH_9.8\r\n".utf8))
+        XCTAssertEqual(sshFP.protocolHint, "ssh")
+        XCTAssertEqual(sshFP.protocolBanner, "SSH-2.0-OpenSSH_9.8")
+
+        let socksFP = ProtocolFingerprinter.inspect(Data([0x05, 0x01, 0x00]))
+        XCTAssertEqual(socksFP.protocolHint, "socks5")
+    }
+
+    func testDNSDomainMetricsAndResponseMetadata() throws {
+        let normal = DNSDomainMetrics.analyze("api.github.com")
+        let tunnel = DNSDomainMetrics.analyze("a9f8c7b6e5d4k3j2m1n0p9q8r7s6t5u4v3w2x1y0z9.exfil.evil.tld")
+        XCTAssertLessThan(normal.subdomainEntropy, 2.0)
+        XCTAssertGreaterThan(tunnel.subdomainEntropy, 3.8)
+        XCTAssertGreaterThanOrEqual(tunnel.maxLabelLength, 40)
+
+        // Parse NXDOMAIN response metadata
+        var query: [UInt8] = [0xab, 0xcd, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+        query.append(contentsOf: [4, 0x74, 0x65, 0x73, 0x74, 3, 0x63, 0x6f, 0x6d, 0x00, 0x00, 0x01, 0x00, 0x01])
+        let blockedResp = try XCTUnwrap(DNSWireParser.synthesizeBlockedResponse(for: Data(query)))
+        let parsed = try XCTUnwrap(DNSWireParser.parseResponse(from: blockedResp))
+        XCTAssertEqual(parsed.rcode, 3)
+        XCTAssertEqual(parsed.rcodeName, "NXDOMAIN")
+    }
+
+    func testProcessInspectorRedactsSecretsAndChecksAncestry() {
+        let dirty = "curl -H 'Authorization: Bearer mySuperSecretToken12345' --api-key=sk-1234567890abcdefghijklmnop https://alice:hunter2@api.example.com/v1"
+        let clean = ProcessInspector.redactSensitiveCommandLine(dirty)
+        XCTAssertFalse(clean.contains("mySuperSecretToken12345"))
+        XCTAssertFalse(clean.contains("sk-1234567890abcdefghijklmnop"))
+        XCTAssertFalse(clean.contains("hunter2"))
+        XCTAssertTrue(clean.contains("<redacted>"))
+
+        let ancestry = ProcessInspector.ancestryForPID(getpid())
+        XCTAssertFalse(ancestry.isEmpty)
+
+        let hash = ProcessInspector.cachedBinarySHA256(forPath: "/usr/bin/true")
+        XCTAssertEqual(hash?.count, 64)
+    }
+
+    // MARK: - Persistent SQLite WAL TelemetryStore & Security Sweep Engine
+
+    func testTelemetryStoreIngestionFlowByteDeltasAndNoDoubleCounting() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-telemetry-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = TelemetryStore(databaseURL: dir.appendingPathComponent("telemetry.db"))
+
+        let now = Date()
+        let flowUUID = UUID()
+        let proc = ProcessIdentity(
+            pid: 4242,
+            path: "/Applications/Demo.app/Contents/MacOS/Demo",
+            name: "Demo",
+            signingID: "com.example.demo",
+            teamID: "TEAMDEMO",
+            uid: 501,
+            ancestry: ["launchd", "Demo"],
+            binarySHA256: String(repeating: "a", count: 64)
+        )
+
+        let conn = ConnectionEvent(
+            flowID: flowUUID,
+            timestamp: now,
+            process: proc,
+            direction: "outbound",
+            localPort: 54321,
+            remoteIP: "93.184.216.34",
+            remoteHostname: "api.example.com",
+            hostnameSource: "tls_sni",
+            dnsCorrelated: "tls_sni",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            action: "allowed",
+            reason: "smart_guard_tier2_audit",
+            state: "active",
+            viaVPN: true,
+            bytesOut: 0,
+            bytesIn: 0,
+            tlsVersion: "1.3",
+            tlsALPN: "h2",
+            ja4: "t13d1516h2_8daaf6152771_b0da82dd1658",
+            protocolHint: "tls"
+        )
+        store.recordConnection(conn)
+
+        // Periodic stats update #1: 100 KB out, 20 KB in
+        store.applyFlowUpdate(FlowReportUpdate(
+            flowID: flowUUID,
+            bytesOut: 100_000,
+            bytesIn: 20_000,
+            durationMs: 1500,
+            closed: false,
+            timestamp: now.addingTimeInterval(1.5)
+        ))
+        // Periodic stats update #2 (cumulative counters from NEFilterReport): 250 KB out, 50 KB in
+        store.applyFlowUpdate(FlowReportUpdate(
+            flowID: flowUUID,
+            bytesOut: 250_000,
+            bytesIn: 50_000,
+            durationMs: 4200,
+            closed: true,
+            timestamp: now.addingTimeInterval(4.2)
+        ))
+
+        let queried = store.queryConnections(ConnectionQueryFilter(process: "Demo", ja4: "t13d1516h2"))
+        XCTAssertEqual(queried.count, 1)
+        XCTAssertEqual(queried[0].bytesOut, 250_000)
+        XCTAssertEqual(queried[0].bytesIn, 50_000)
+        XCTAssertEqual(queried[0].durationMs, 4200)
+        XCTAssertEqual(queried[0].state, "closed")
+        XCTAssertTrue(queried[0].viaVPN)
+        XCTAssertEqual(queried[0].process.ancestry, ["launchd", "Demo"])
+
+        // Verify hourly rollup and seen_pairs applied deltas cleanly without double-counting
+        let summary = store.trafficSummary(TrafficSummaryQuery(
+            since: now.addingTimeInterval(-3600),
+            until: now.addingTimeInterval(3600),
+            groupBy: "process"
+        ))
+        XCTAssertEqual(summary.count, 1)
+        XCTAssertEqual(summary[0]["bytes_out"] as? Int64, 250_000)
+        XCTAssertEqual(summary[0]["bytes_in"] as? Int64, 50_000)
+
+        let baseline = store.baselineLookup(process: "Demo", host: "api.example.com")
+        XCTAssertEqual(baseline.count, 1)
+        XCTAssertEqual(baseline[0]["total_bytes_out"] as? Int64, 250_000)
+        XCTAssertEqual(baseline[0]["total_bytes_in"] as? Int64, 50_000)
+        XCTAssertEqual(baseline[0]["ja4_seen"] as? String, "t13d1516h2_8daaf6152771_b0da82dd1658")
+
+        let stats = store.stats()
+        XCTAssertEqual(stats.flowCount, 1)
+        XCTAssertEqual(stats.totalBytesOutRecorded, 250_000)
+        XCTAssertEqual(stats.totalBytesInRecorded, 50_000)
+    }
+
+    func testTelemetryStoreAnomalyDetectorsAndRetentionPruning() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-anomalies-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = TelemetryStore(
+            databaseURL: dir.appendingPathComponent("telemetry.db"),
+            rawRetentionDays: 30,
+            hourlyRetentionDays: 365
+        )
+
+        let now = Date()
+        var conns: [ConnectionEvent] = []
+        var dnsEntries: [DNSLogEntry] = []
+
+        // 1. Exfiltration + suspicious unsigned /tmp binary + binary drift (2 hashes at same path)
+        let dropper1 = ProcessIdentity(
+            pid: 9001,
+            path: "/tmp/dropper",
+            name: "dropper",
+            isAdHocSigned: true,
+            ancestry: ["launchd", "Terminal", "zsh", "dropper"],
+            binarySHA256: String(repeating: "1", count: 64)
+        )
+        let dropper2 = ProcessIdentity(
+            pid: 9002,
+            path: "/tmp/dropper",
+            name: "dropper",
+            isAdHocSigned: true,
+            ancestry: ["launchd", "Terminal", "zsh", "dropper"],
+            binarySHA256: String(repeating: "2", count: 64)
+        )
+        conns.append(ConnectionEvent(
+            timestamp: now.addingTimeInterval(-600),
+            process: dropper1,
+            remoteIP: "198.51.100.42",
+            remoteHostname: "exfil.badguy.test",
+            hostnameSource: "tls_sni",
+            dnsCorrelated: "tls_sni",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            action: "allowed",
+            reason: "suspicious_path",
+            bytesOut: 12_000_000,
+            bytesIn: 12_000
+        ))
+        conns.append(ConnectionEvent(
+            timestamp: now.addingTimeInterval(-300),
+            process: dropper2,
+            remoteIP: "1.1.1.1",
+            remoteHostname: nil,
+            hostnameSource: nil,
+            dnsCorrelated: "no_dns_raw_ip",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            action: "allowed",
+            reason: "raw_ip_unusual_port",
+            bytesOut: 4096,
+            bytesIn: 1024
+        ))
+
+        // 2. Periodic C2 beacon (8 hits every 60s)
+        let beaconProc = ProcessIdentity(pid: 9100, path: "/usr/local/bin/agent", name: "agent", isAdHocSigned: true)
+        for i in 0..<8 {
+            conns.append(ConnectionEvent(
+                timestamp: now.addingTimeInterval(Double(-1000 + i * 60)),
+                process: beaconProc,
+                remoteIP: "203.0.113.77",
+                remoteHostname: "c2.beacon.test",
+                hostnameSource: "tls_sni",
+                dnsCorrelated: "tls_sni",
+                remotePort: 8443,
+                networkProtocol: "tcp",
+                action: "allowed",
+                bytesOut: 512,
+                bytesIn: 256
+            ))
+        }
+
+        // 3. Port scanner (14 distinct ports) + deny burst (6 denies on one target)
+        let scanner = ProcessIdentity(pid: 9200, path: "/usr/bin/nc", name: "nc", isPlatformBinary: true)
+        for p in 1000..<1014 {
+            conns.append(ConnectionEvent(
+                timestamp: now.addingTimeInterval(-200),
+                process: scanner,
+                remoteIP: "198.51.100.99",
+                remotePort: UInt16(p),
+                networkProtocol: "tcp",
+                action: "denied",
+                reason: "rule_deny"
+            ))
+        }
+        for _ in 0..<6 {
+            conns.append(ConnectionEvent(
+                timestamp: now.addingTimeInterval(-150),
+                process: scanner,
+                remoteIP: "198.51.100.99",
+                remotePort: 22,
+                networkProtocol: "tcp",
+                action: "denied",
+                reason: "rule_deny"
+            ))
+        }
+
+        // 4. Inbound connection
+        conns.append(ConnectionEvent(
+            timestamp: now.addingTimeInterval(-100),
+            process: dropper1,
+            direction: "inbound",
+            localPort: 4444,
+            remoteIP: "203.0.113.88",
+            remotePort: 51234,
+            networkProtocol: "tcp",
+            action: "allowed",
+            reason: "inbound_observed",
+            bytesOut: 1024,
+            bytesIn: 2048
+        ))
+
+        // 5. DNS tunneling (high-entropy label) + NXDOMAIN spike (12 unique NXDOMAINs)
+        for i in 0..<12 {
+            let randomHex = String(format: "a9f8c7b6e5d4k3j2m1n0p9q8r7s6t5u4v3%02d", i)
+            dnsEntries.append(DNSLogEntry(
+                timestamp: now.addingTimeInterval(Double(-120 + i)),
+                domain: "\(randomHex).tunnel.evil.test",
+                queryType: "TXT",
+                process: dropper1,
+                action: "forwarded",
+                rcode: "NXDOMAIN",
+                upstream: "https://9.9.9.9/dns-query",
+                latencyMs: 12.0
+            ))
+        }
+
+        // 5b. Local mDNS / reverse-DNS noise must NOT be flagged as dns_tunneling
+        dnsEntries.append(DNSLogEntry(
+            timestamp: now.addingTimeInterval(-90),
+            domain: "a9f8c7b6e5d4k3j2m1n0p9q8r7s6t5u4v3._airplay._tcp.local",
+            queryType: "PTR",
+            process: beaconProc,
+            action: "local_passthrough",
+            rcode: "NOERROR"
+        ))
+        dnsEntries.append(DNSLogEntry(
+            timestamp: now.addingTimeInterval(-85),
+            domain: "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.e.f.ip6.arpa",
+            queryType: "PTR",
+            process: beaconProc,
+            action: "local_passthrough",
+            rcode: "NXDOMAIN"
+        ))
+
+        // 6. Old flow from 45 days ago (should be pruned from raw flows, preserved in hourly rollups)
+        conns.append(ConnectionEvent(
+            timestamp: now.addingTimeInterval(-45 * 86_400),
+            process: beaconProc,
+            remoteIP: "93.184.216.34",
+            remoteHostname: "old.example.com",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            action: "allowed",
+            bytesOut: 99_000,
+            bytesIn: 11_000
+        ))
+
+        store.ingestBatch(TelemetryBatch(connections: conns, dnsEntries: dnsEntries))
+
+        // Run all 10 anomaly detectors over the last 24h
+        let report = store.detectAnomalies(AnomalyQuery(
+            since: now.addingTimeInterval(-86_400),
+            until: now.addingTimeInterval(60),
+            minExfilBytes: 5 * 1024 * 1024,
+            minBeaconHits: 6
+        ))
+        let findings = try XCTUnwrap(report["findings"] as? [String: [[String: Any]]])
+        XCTAssertFalse((findings["first_seen"] ?? []).isEmpty, "Expected first_seen findings")
+        XCTAssertFalse((findings["exfiltration"] ?? []).isEmpty, "Expected exfiltration findings")
+        XCTAssertFalse((findings["beaconing"] ?? []).isEmpty, "Expected beaconing findings")
+        let dnsTunnelFindings = findings["dns_tunneling"] ?? []
+        XCTAssertFalse(dnsTunnelFindings.isEmpty, "Expected dns_tunneling findings")
+        XCTAssertFalse(dnsTunnelFindings.contains {
+            let dom = ($0["registrable_domain"] as? String) ?? ""
+            return dom.hasSuffix(".local") || dom.hasSuffix(".arpa")
+        }, "Local/mDNS/arpa domains must be excluded from dns_tunneling")
+        XCTAssertFalse((findings["dns_bypass"] ?? []).isEmpty, "Expected dns_bypass findings")
+        XCTAssertFalse((findings["binary_drift"] ?? []).isEmpty, "Expected binary_drift findings")
+        XCTAssertFalse((findings["suspicious_procs"] ?? []).isEmpty, "Expected suspicious_procs findings")
+        XCTAssertFalse((findings["port_scan"] ?? []).isEmpty, "Expected port_scan findings")
+        XCTAssertFalse((findings["deny_bursts"] ?? []).isEmpty, "Expected deny_bursts findings")
+        XCTAssertFalse((findings["inbound"] ?? []).isEmpty, "Expected inbound findings")
+
+        // Verify process timeline bundles DNS + connections + baselines + binary sightings
+        let timeline = store.processTimeline(
+            process: "dropper",
+            pid: nil,
+            since: now.addingTimeInterval(-3600),
+            until: now.addingTimeInterval(60)
+        )
+        XCTAssertEqual((timeline["binary_sightings"] as? [[String: Any]])?.count, 2)
+        XCTAssertGreaterThanOrEqual((timeline["dns_count"] as? Int) ?? 0, 12)
+        XCTAssertGreaterThanOrEqual((timeline["connection_count"] as? Int) ?? 0, 3)
+
+        // Verify pruning removes 45-day-old raw flow while preserving its hourly rollup
+        let beforePrune = store.stats().flowCount
+        store.pruneExpiredData(now: now)
+        let afterPrune = store.stats().flowCount
+        XCTAssertEqual(afterPrune, beforePrune - 1)
+
+        // Querying 60-day summary transparently hits traffic_hourly and still finds old.example.com
+        let longSummary = store.trafficSummary(TrafficSummaryQuery(
+            since: now.addingTimeInterval(-60 * 86_400),
+            until: now.addingTimeInterval(60),
+            groupBy: "domain",
+            domain: "old.example.com"
+        ))
+        XCTAssertEqual(longSummary.count, 1)
+        XCTAssertEqual(longSummary[0]["bytes_out"] as? Int64, 99_000)
+    }
+
+    func testMCPSecuritySweepToolsRoundTrip() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snatch-mcp-sweep-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let telemetry = TelemetryStore(databaseURL: dir.appendingPathComponent("telemetry.db"))
+
+        let proc = ProcessIdentity(pid: 777, path: "/Applications/Test.app/Contents/MacOS/Test", name: "Test", signingID: "com.test.app")
+        telemetry.recordConnection(ConnectionEvent(
+            process: proc,
+            remoteIP: "93.184.216.34",
+            remoteHostname: "api.test.org",
+            hostnameSource: "tls_sni",
+            dnsCorrelated: "tls_sni",
+            remotePort: 443,
+            networkProtocol: "tcp",
+            action: "allowed",
+            bytesOut: 64_000,
+            bytesIn: 128_000
+        ))
+
+        final class TelemetryStub: SnatchControlDelegate {
+            let store: TelemetryStore
+            init(store: TelemetryStore) { self.store = store }
+            func mcpGetStatus() -> [String: Any] { ["mode": "smart_guard", "filter_running": true, "dns_proxy_running": true] }
+            func mcpListPending() -> [PendingFlow] { [] }
+            func mcpListRules() -> [FirewallRule] { [] }
+            func mcpRecentConnections(limit: Int, processFilter: String?, hostFilter: String?, actionFilter: String?) -> [ConnectionEvent] { [] }
+            func mcpRecentDNS(limit: Int, domainFilter: String?, actionFilter: String?) -> [DNSLogEntry] { [] }
+            func mcpDecideFlow(_ d: FlowDecision) throws -> [String: Any] { [:] }
+            func mcpDecideBatch(_ ds: [FlowDecision]) throws -> [String: Any] { [:] }
+            func mcpAddRule(_ r: FirewallRule) throws -> FirewallRule { r }
+            func mcpRemoveRule(id: UUID) throws -> Bool { false }
+            func mcpSetDNSBlock(domain: String, blocked: Bool) -> [String] { [] }
+            func mcpSetDNSUpstream(mode: DNSUpstreamMode, dohURL: String?, dotHost: String?, dotServerName: String?, dotPort: UInt16?) -> DNSConfig { DNSConfig() }
+            func mcpSetMode(_ m: FirewallMode) throws -> SnatchConfig { SnatchConfig() }
+            func mcpReloadRules() -> [String: Any] { [:] }
+            func mcpSetVPN(enabled: Bool, profile: String?) throws -> [String: Any] { [:] }
+            func mcpImportVPNConfig(path: String, entry: String?, name: String?, activate: Bool, importAll: Bool) throws -> [String: Any] { [:] }
+            func mcpRemoveVPNConfig(profile: String) throws -> [String: Any] { [:] }
+            func mcpDNSSubscriptions(action: String, id: String?, name: String?, url: String?) throws -> [String: Any] { [:] }
+
+            func mcpQueryConnections(_ filter: ConnectionQueryFilter) -> [ConnectionEvent] { store.queryConnections(filter) }
+            func mcpQueryDNS(_ filter: DNSQueryFilter) -> [DNSLogEntry] { store.queryDNS(filter) }
+            func mcpTrafficSummary(_ query: TrafficSummaryQuery) -> [[String: Any]] { store.trafficSummary(query) }
+            func mcpDetectAnomalies(_ query: AnomalyQuery) -> [String: Any] { store.detectAnomalies(query) }
+            func mcpProcessTimeline(process: String?, pid: Int32?, since: Date, until: Date, limit: Int) -> [String: Any] {
+                store.processTimeline(process: process, pid: pid, since: since, until: until, limit: limit)
+            }
+            func mcpBaselineLookup(process: String?, host: String?, limit: Int) -> [[String: Any]] {
+                store.baselineLookup(process: process, host: host, limit: limit)
+            }
+            func mcpTelemetryStats() -> TelemetryDBStats? { store.stats() }
+            func mcpSecuritySweep(windowHours: Double, minExfilBytes: Int64, minBeaconHits: Int) -> [String: Any] {
+                ["window_hours": windowHours, "anomalies": store.detectAnomalies(AnomalyQuery())]
+            }
+        }
+
+        let stub = TelemetryStub(store: telemetry)
+        let handler = MCPHandler(delegate: stub)
+
+        func callTool(_ name: String, args: [String: Any] = [:]) throws -> [String: Any] {
+            let payload: [String: Any] = [
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": ["name": name, "arguments": args]
+            ]
+            let req = try JSONSerialization.data(withJSONObject: payload)
+            let respData = try XCTUnwrap(handler.handleJSONRPC(req))
+            let resp = try XCTUnwrap(JSONSerialization.jsonObject(with: respData) as? [String: Any])
+            let result = try XCTUnwrap(resp["result"] as? [String: Any])
+            XCTAssertEqual(result["isError"] as? Bool, false, "Tool \(name) returned error: \(result)")
+            let content = try XCTUnwrap((result["content"] as? [[String: Any]])?.first?["text"] as? String)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(content.utf8)) as? [String: Any])
+        }
+
+        let compactRes = try callTool("snatch_query_connections", args: ["process": "Test", "compact": true])
+        XCTAssertEqual(compactRes["count"] as? Int, 1)
+
+        let summaryRes = try callTool("snatch_traffic_summary", args: ["group_by": "domain", "since_hours": 24])
+        XCTAssertEqual(summaryRes["count"] as? Int, 1)
+
+        let baseRes = try callTool("snatch_baseline_lookup", args: ["process": "Test", "host": "api.test.org"])
+        XCTAssertEqual(baseRes["seen_before"] as? Bool, true)
+
+        let statsRes = try callTool("snatch_telemetry_stats")
+        XCTAssertEqual(statsRes["flowCount"] as? Int, 1)
+
+        let sweepRes = try callTool("snatch_security_sweep", args: ["window_hours": 12])
+        XCTAssertEqual(sweepRes["window_hours"] as? Double, 12.0)
+
+        let timelineRes = try callTool("snatch_process_timeline", args: ["process": "Test"])
+        XCTAssertEqual(timelineRes["connection_count"] as? Int, 1)
+
+        let socketsRes = try callTool("snatch_listening_sockets", args: ["include_loopback": true])
+        XCTAssertNotNil(socketsRes["sockets"])
     }
 }

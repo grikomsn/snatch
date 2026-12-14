@@ -39,6 +39,27 @@ private struct DNSCacheEntry {
     let expiresAt: Date
 }
 
+private struct ActiveFlowState {
+    let flowID: UUID
+    let startedAt: Date
+    var lastUpdatedAt: Date
+    var lastFlushedAt: Date
+    var lastFlushedBytesOut: Int64
+    var lastFlushedBytesIn: Int64
+    var bytesOut: Int64
+    var bytesIn: Int64
+    let process: ProcessIdentity
+    let direction: String
+    let localPort: UInt16?
+    let remoteIP: String
+    let remoteHostname: String?
+    let remotePort: UInt16
+    let networkProtocol: String
+    let ja4: String?
+    let protocolHint: String?
+    let viaVPN: Bool
+}
+
 final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCProtocol {
     static let shared = ExtensionCore()
 
@@ -59,6 +80,17 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
     private var dnsCache: [String: DNSCacheEntry] = [:]
     private var recentConnections = RingBuffer<ConnectionEvent>(capacity: SharedConstants.maxConnectionLogEntries)
     private var recentDNS = RingBuffer<DNSLogEntry>(capacity: SharedConstants.maxDNSLogEntries)
+    private var activeFlows: [UUID: ActiveFlowState] = [:]
+
+    /// Batched telemetry queue streamed to the host app's SQLite store over XPC.
+    private var pendingBatchConnections: [ConnectionEvent] = []
+    private var pendingBatchFlowUpdates: [FlowReportUpdate] = []
+    private var pendingBatchDNS: [DNSLogEntry] = []
+    private var droppedConnectionsCount = 0
+    private var droppedDNSCount = 0
+    private var telemetryFlushTimer: DispatchSourceTimer?
+    private static let maxPendingBatchItems = 8192
+
     /// Deduplicates Tier-2 audit notifications in the extension so routine allowed flows
     /// never serialize JSON or cross XPC unless an SSE agent is connected and sees a new pair.
     private var seenAuditPairs = Set<String>()
@@ -147,6 +179,9 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
 
     func registerHost(reply: @escaping (Bool) -> Void) {
         logger.info("Host registered with System Extension")
+        stateQueue.async { [weak self] in
+            self?.flushTelemetryBatchLocked()
+        }
         reply(true)
     }
 
@@ -279,6 +314,7 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
             var currentStats = self.stats
             currentStats.activePendingCount = self.pendingByID.count
             currentStats.dnsCacheEntries = self.dnsCache.count
+            currentStats.activeFlowCount = self.activeFlows.count
 
             let pending = self.pendingByID.values.map { group -> PendingFlow in
                 var p = group.pending
@@ -301,6 +337,7 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
             var currentStats = self.stats
             currentStats.activePendingCount = self.pendingByID.count
             currentStats.dnsCacheEntries = self.dnsCache.count
+            currentStats.activeFlowCount = self.activeFlows.count
 
             let pending = self.pendingByID.values.map { group -> PendingFlow in
                 var p = group.pending
@@ -315,6 +352,38 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
                 recentDNS: self.recentDNS.orderedElements()
             )
             let data = try? self.stateEncoder.encode(snapshot)
+            reply(data)
+        }
+    }
+
+    func fetchActiveFlows(reply: @escaping (Data?) -> Void) {
+        stateQueue.async { [weak self] in
+            guard let self else {
+                reply(nil)
+                return
+            }
+            let now = Date()
+            let snapshots = self.activeFlows.values.map { st in
+                ActiveFlowSnapshot(
+                    flowID: st.flowID,
+                    startedAt: st.startedAt,
+                    lastUpdatedAt: st.lastUpdatedAt,
+                    durationMs: max(0, Int64(now.timeIntervalSince(st.startedAt) * 1000.0)),
+                    process: st.process,
+                    direction: st.direction,
+                    localPort: st.localPort,
+                    remoteIP: st.remoteIP,
+                    remoteHostname: st.remoteHostname,
+                    remotePort: st.remotePort,
+                    networkProtocol: st.networkProtocol,
+                    bytesOut: st.bytesOut,
+                    bytesIn: st.bytesIn,
+                    ja4: st.ja4,
+                    protocolHint: st.protocolHint,
+                    viaVPN: st.viaVPN
+                )
+            }.sorted { $0.lastUpdatedAt > $1.lastUpdatedAt }
+            let data = try? self.stateEncoder.encode(snapshots)
             reply(data)
         }
     }
@@ -649,11 +718,17 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
             guard let provider = item.provider else { continue }
             switch (item.stage, action) {
             case (.newFlow, .allow):
-                provider.resumeFlow(item.flow, with: NEFilterNewFlowVerdict.allow())
+                let v = NEFilterNewFlowVerdict.allow()
+                v.shouldReport = true
+                v.statisticsReportFrequency = .low
+                provider.resumeFlow(item.flow, with: v)
             case (.newFlow, .deny):
                 provider.resumeFlow(item.flow, with: NEFilterNewFlowVerdict.drop())
             case (.outboundData, .allow):
-                provider.resumeFlow(item.flow, with: NEFilterDataVerdict.allow())
+                let v = NEFilterDataVerdict.allow()
+                v.shouldReport = true
+                v.statisticsReportFrequency = .low
+                provider.resumeFlow(item.flow, with: v)
             case (.outboundData, .deny):
                 provider.resumeFlow(item.flow, with: NEFilterDataVerdict.drop())
             }
@@ -672,17 +747,30 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
             stats.totalDenied += group.flows.count
         }
 
-        let event = ConnectionEvent(
-            process: group.pending.process,
-            remoteIP: group.pending.remoteIP,
-            remoteHostname: group.pending.remoteHostname,
-            hostnameSource: group.pending.hostnameSource,
-            remotePort: group.pending.remotePort,
-            networkProtocol: group.pending.networkProtocol,
-            action: eventAction,
-            reason: reason
-        )
-        appendConnectionLocked(event)
+        let now = Date()
+        for item in group.flows {
+            let flowID = item.flow.identifier
+            let event = ConnectionEvent(
+                flowID: flowID,
+                timestamp: now,
+                process: group.pending.process,
+                direction: group.pending.direction,
+                remoteIP: group.pending.remoteIP,
+                remoteHostname: group.pending.remoteHostname,
+                hostnameSource: group.pending.hostnameSource,
+                dnsCorrelated: group.pending.hostnameSource ?? (group.pending.remoteHostname == nil ? "no_dns_raw_ip" : "flow"),
+                remotePort: group.pending.remotePort,
+                networkProtocol: group.pending.networkProtocol,
+                action: eventAction,
+                reason: reason,
+                state: action == .allow ? "active" : "denied",
+                viaVPN: nativeVPNRunning && !RuleEngine.isPrivateOrLocalIP(group.pending.remoteIP)
+            )
+            appendConnectionLocked(event)
+            if action == .allow {
+                registerActiveFlowLocked(from: event)
+            }
+        }
         hostProxy()?.didResolvePendingFlow(id, action: eventAction, reason: reason)
 
         if timedOut && agentConnected && (config.mode == .smartGuard || config.mode == .askPine) {
@@ -695,15 +783,11 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
         return true
     }
 
-    // MARK: - Telemetry Recording
+    // MARK: - Telemetry Recording & Active Flow Accounting
 
-    func recordConnection(_ event: ConnectionEvent) {
+    func recordConnection(_ event: ConnectionEvent, trackActive: Bool = false) {
         stateQueue.async { [weak self] in
             guard let self else { return }
-            // Observability for the deliberate fail-open paths: a suspicious flow
-            // was allowed only because no agent was connected to decide it. The
-            // connection event already carries the reason; surface it in the
-            // system log at warning level so fail-open windows are greppable.
             if let reason = event.reason,
                reason.hasPrefix("smart_guard_no_agent") || reason == "ask_pine_no_agent_connected" {
                 self.logger.warning("Failing open with no agent connected: \(reason, privacy: .public) proc=\(event.process.name) target=\(event.remoteHostname ?? event.remoteIP):\(event.remotePort)")
@@ -714,13 +798,127 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
                 self.stats.totalDenied += 1
             }
             self.appendConnectionLocked(event)
+            if trackActive {
+                self.registerActiveFlowLocked(from: event)
+            }
         }
+    }
+
+    func handleFlowReport(flowID: UUID, bytesOut: Int64, bytesIn: Int64, closed: Bool) {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            let now = Date()
+            let clampedOut = max(0, bytesOut)
+            let clampedIn = max(0, bytesIn)
+
+            guard var active = self.activeFlows[flowID] else {
+                // Report arrived after eviction or for an untracked flow; emit final close update if bytes > 0
+                if closed && (clampedOut > 0 || clampedIn > 0) {
+                    self.enqueueFlowUpdateLocked(FlowReportUpdate(
+                        flowID: flowID,
+                        bytesOut: clampedOut,
+                        bytesIn: clampedIn,
+                        durationMs: 0,
+                        closed: true,
+                        timestamp: now
+                    ))
+                }
+                return
+            }
+
+            let deltaOut = max(0, clampedOut - active.bytesOut)
+            let deltaIn = max(0, clampedIn - active.bytesIn)
+            self.stats.totalBytesOut += deltaOut
+            self.stats.totalBytesIn += deltaIn
+
+            active.bytesOut = max(active.bytesOut, clampedOut)
+            active.bytesIn = max(active.bytesIn, clampedIn)
+            active.lastUpdatedAt = now
+            let durationMs = max(0, Int64(now.timeIntervalSince(active.startedAt) * 1000.0))
+
+            if closed {
+                self.activeFlows.removeValue(forKey: flowID)
+                self.enqueueFlowUpdateLocked(FlowReportUpdate(
+                    flowID: flowID,
+                    bytesOut: active.bytesOut,
+                    bytesIn: active.bytesIn,
+                    durationMs: durationMs,
+                    closed: true,
+                    timestamp: now
+                ))
+            } else {
+                let bytesSinceFlush = (active.bytesOut - active.lastFlushedBytesOut) + (active.bytesIn - active.lastFlushedBytesIn)
+                let secondsSinceFlush = now.timeIntervalSince(active.lastFlushedAt)
+                if bytesSinceFlush >= 65_536 || (secondsSinceFlush >= 15.0 && bytesSinceFlush > 0) {
+                    active.lastFlushedAt = now
+                    active.lastFlushedBytesOut = active.bytesOut
+                    active.lastFlushedBytesIn = active.bytesIn
+                    self.enqueueFlowUpdateLocked(FlowReportUpdate(
+                        flowID: flowID,
+                        bytesOut: active.bytesOut,
+                        bytesIn: active.bytesIn,
+                        durationMs: durationMs,
+                        closed: false,
+                        timestamp: now
+                    ))
+                }
+                self.activeFlows[flowID] = active
+            }
+        }
+    }
+
+    func clearActiveFlows() {
+        stateQueue.async { [weak self] in
+            self?.activeFlows.removeAll()
+        }
+    }
+
+    private func registerActiveFlowLocked(from event: ConnectionEvent) {
+        guard let flowID = event.flowID else { return }
+        if activeFlows.count >= SharedConstants.maxActiveFlowsTracked {
+            // Reap oldest stale flows if table fills
+            let cutoff = Date().addingTimeInterval(-3600)
+            activeFlows = activeFlows.filter { $0.value.lastUpdatedAt > cutoff }
+            if activeFlows.count >= SharedConstants.maxActiveFlowsTracked {
+                let dropKeys = activeFlows.sorted { $0.value.lastUpdatedAt < $1.value.lastUpdatedAt }
+                    .prefix(SharedConstants.maxActiveFlowsTracked / 4)
+                    .map(\.key)
+                for k in dropKeys { activeFlows.removeValue(forKey: k) }
+            }
+        }
+        let now = event.timestamp
+        activeFlows[flowID] = ActiveFlowState(
+            flowID: flowID,
+            startedAt: now,
+            lastUpdatedAt: now,
+            lastFlushedAt: now,
+            lastFlushedBytesOut: event.bytesOut,
+            lastFlushedBytesIn: event.bytesIn,
+            bytesOut: event.bytesOut,
+            bytesIn: event.bytesIn,
+            process: event.process,
+            direction: event.direction,
+            localPort: event.localPort,
+            remoteIP: event.remoteIP,
+            remoteHostname: event.remoteHostname,
+            remotePort: event.remotePort,
+            networkProtocol: event.networkProtocol,
+            ja4: event.ja4,
+            protocolHint: event.protocolHint,
+            viaVPN: event.viaVPN
+        )
     }
 
     private func appendConnectionLocked(_ event: ConnectionEvent) {
         recentConnections.append(event)
-        // Only push over XPC for brand-new Tier-2 audit pairs when an SSE agent is connected.
-        // All other connection logs stay in the extension's ring buffer and are fetched on demand.
+        if pendingBatchConnections.count >= Self.maxPendingBatchItems {
+            pendingBatchConnections.removeFirst()
+            droppedConnectionsCount += 1
+        }
+        pendingBatchConnections.append(event)
+        scheduleTelemetryFlushLocked()
+
+        // Push brand-new Tier-2 audit pairs immediately when an SSE agent is connected.
         guard agentConnected, event.reason == "smart_guard_tier2_audit" else { return }
         let targetHost = event.remoteHostname.map { RuleEngine.registrableDomain(for: $0) } ?? event.remoteIP
         let key = "\(event.process.stableKey)|\(targetHost)"
@@ -734,6 +932,14 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
         }
     }
 
+    private func enqueueFlowUpdateLocked(_ update: FlowReportUpdate) {
+        if pendingBatchFlowUpdates.count >= Self.maxPendingBatchItems {
+            pendingBatchFlowUpdates.removeFirst()
+        }
+        pendingBatchFlowUpdates.append(update)
+        scheduleTelemetryFlushLocked()
+    }
+
     func recordDNS(_ entry: DNSLogEntry) {
         stateQueue.async { [weak self] in
             guard let self else { return }
@@ -742,11 +948,62 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
                 self.stats.totalDNSBlocked += 1
             }
             self.recentDNS.append(entry)
-            // Only push blocked DNS entries over XPC while an SSE agent is listening for `dns_blocked`.
+            if self.pendingBatchDNS.count >= Self.maxPendingBatchItems {
+                self.pendingBatchDNS.removeFirst()
+                self.droppedDNSCount += 1
+            }
+            self.pendingBatchDNS.append(entry)
+            self.scheduleTelemetryFlushLocked()
+
+            // Only push blocked DNS entries over XPC immediately while an SSE agent is listening for `dns_blocked`.
             guard self.agentConnected, entry.action == "blocked" else { return }
             if let data = try? self.stateEncoder.encode(entry) {
                 self.hostProxy()?.didRecordDNSQuery(data)
             }
+        }
+    }
+
+    private func scheduleTelemetryFlushLocked() {
+        guard hostConnection != nil else { return }
+        let total = pendingBatchConnections.count + pendingBatchFlowUpdates.count + pendingBatchDNS.count
+        if total >= SharedConstants.telemetryBatchFlushSize {
+            flushTelemetryBatchLocked()
+            return
+        }
+        guard telemetryFlushTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: stateQueue)
+        timer.schedule(deadline: .now() + SharedConstants.telemetryBatchFlushInterval)
+        timer.setEventHandler { [weak self] in
+            self?.telemetryFlushTimer?.cancel()
+            self?.telemetryFlushTimer = nil
+            self?.flushTelemetryBatchLocked()
+        }
+        telemetryFlushTimer = timer
+        timer.resume()
+    }
+
+    private func flushTelemetryBatchLocked() {
+        telemetryFlushTimer?.cancel()
+        telemetryFlushTimer = nil
+        guard hostConnection != nil else { return }
+        guard !pendingBatchConnections.isEmpty || !pendingBatchFlowUpdates.isEmpty || !pendingBatchDNS.isEmpty else {
+            return
+        }
+        let batch = TelemetryBatch(
+            connections: pendingBatchConnections,
+            flowUpdates: pendingBatchFlowUpdates,
+            dnsEntries: pendingBatchDNS,
+            droppedConnections: droppedConnectionsCount,
+            droppedDNS: droppedDNSCount
+        )
+        pendingBatchConnections.removeAll(keepingCapacity: true)
+        pendingBatchFlowUpdates.removeAll(keepingCapacity: true)
+        pendingBatchDNS.removeAll(keepingCapacity: true)
+        droppedConnectionsCount = 0
+        droppedDNSCount = 0
+
+        if let data = try? stateEncoder.encode(batch) {
+            hostProxy()?.didReceiveTelemetryBatch(data)
         }
     }
 }

@@ -19,6 +19,7 @@ final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
     var onPendingFlowResolved: ((String, String, String) -> Void)?
     var onConnectionRecorded: ((ConnectionEvent) -> Void)?
     var onDNSRecorded: ((DNSLogEntry) -> Void)?
+    var onTelemetryBatchReceived: ((TelemetryBatch) -> Void)?
 
     func connect() {
         queue.async { [weak self] in
@@ -242,6 +243,23 @@ final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
         }
     }
 
+    func fetchActiveFlows(completion: @escaping ([ActiveFlowSnapshot]) -> Void) {
+        queue.async { [weak self] in
+            guard let p = self?.proxy() else {
+                completion([])
+                return
+            }
+            p.fetchActiveFlows { data in
+                guard let data,
+                      let flows = try? JSONCodec.makeDecoder().decode([ActiveFlowSnapshot].self, from: data) else {
+                    completion([])
+                    return
+                }
+                completion(flows)
+            }
+        }
+    }
+
     // MARK: - SnatchHostXPCProtocol (Extension -> Host Callbacks)
 
     func didReceivePendingFlow(_ jsonData: Data) {
@@ -269,5 +287,10 @@ final class ExtensionClient: NSObject, SnatchHostXPCProtocol {
         DispatchQueue.main.async { [weak self] in
             self?.onDNSRecorded?(entry)
         }
+    }
+
+    func didReceiveTelemetryBatch(_ jsonData: Data) {
+        guard let batch = try? JSONCodec.makeDecoder().decode(TelemetryBatch.self, from: jsonData) else { return }
+        onTelemetryBatchReceived?(batch)
     }
 }

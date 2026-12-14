@@ -18,6 +18,37 @@ public protocol SnatchControlDelegate: AnyObject {
     func mcpImportVPNConfig(path: String, entry: String?, name: String?, activate: Bool, importAll: Bool) throws -> [String: Any]
     func mcpRemoveVPNConfig(profile: String) throws -> [String: Any]
     func mcpDNSSubscriptions(action: String, id: String?, name: String?, url: String?) throws -> [String: Any]
+
+    // Persistent SQLite telemetry & security-sweep tools
+    func mcpQueryConnections(_ filter: ConnectionQueryFilter) -> [ConnectionEvent]
+    func mcpQueryDNS(_ filter: DNSQueryFilter) -> [DNSLogEntry]
+    func mcpTrafficSummary(_ query: TrafficSummaryQuery) -> [[String: Any]]
+    func mcpDetectAnomalies(_ query: AnomalyQuery) -> [String: Any]
+    func mcpProcessTimeline(process: String?, pid: Int32?, since: Date, until: Date, limit: Int) -> [String: Any]
+    func mcpActiveConnections(processFilter: String?, hostFilter: String?, limit: Int) -> [ActiveFlowSnapshot]
+    func mcpListeningSockets(includeLoopback: Bool) -> [ListeningSocketInfo]
+    func mcpBaselineLookup(process: String?, host: String?, limit: Int) -> [[String: Any]]
+    func mcpTelemetryStats() -> TelemetryDBStats?
+    func mcpSecuritySweep(windowHours: Double, minExfilBytes: Int64, minBeaconHits: Int) -> [String: Any]
+}
+
+public extension SnatchControlDelegate {
+    func mcpQueryConnections(_ filter: ConnectionQueryFilter) -> [ConnectionEvent] {
+        mcpRecentConnections(limit: filter.limit, processFilter: filter.process, hostFilter: filter.host ?? filter.domain, actionFilter: filter.action)
+    }
+    func mcpQueryDNS(_ filter: DNSQueryFilter) -> [DNSLogEntry] {
+        mcpRecentDNS(limit: filter.limit, domainFilter: filter.domain, actionFilter: filter.action)
+    }
+    func mcpTrafficSummary(_ query: TrafficSummaryQuery) -> [[String: Any]] { [] }
+    func mcpDetectAnomalies(_ query: AnomalyQuery) -> [String: Any] { ["total_findings": 0, "findings": [:]] }
+    func mcpProcessTimeline(process: String?, pid: Int32?, since: Date, until: Date, limit: Int) -> [String: Any] { [:] }
+    func mcpActiveConnections(processFilter: String?, hostFilter: String?, limit: Int) -> [ActiveFlowSnapshot] { [] }
+    func mcpListeningSockets(includeLoopback: Bool) -> [ListeningSocketInfo] {
+        ProcessInspector.inspectListeningSockets(includeLoopback: includeLoopback)
+    }
+    func mcpBaselineLookup(process: String?, host: String?, limit: Int) -> [[String: Any]] { [] }
+    func mcpTelemetryStats() -> TelemetryDBStats? { nil }
+    func mcpSecuritySweep(windowHours: Double, minExfilBytes: Int64, minBeaconHits: Int) -> [String: Any] { [:] }
 }
 
 public final class MCPHandler {
@@ -143,6 +174,180 @@ public final class MCPHandler {
                 )
                 struct Resp: Encodable { let queries: [DNSLogEntry]; let count: Int }
                 return toolEncodable(Resp(queries: entries, count: entries.count))
+
+            case "snatch_query_connections":
+                let (since, until) = parseTimeWindow(args: args, defaultHours: nil)
+                let filter = ConnectionQueryFilter(
+                    since: since,
+                    until: until,
+                    process: nonEmptyString(args["process"]),
+                    signingID: nonEmptyString(args["signing_id"]),
+                    teamID: nonEmptyString(args["team_id"]),
+                    host: nonEmptyString(args["host"]),
+                    domain: nonEmptyString(args["domain"]),
+                    ip: nonEmptyString(args["ip"]),
+                    port: parseUInt16(args["port"]),
+                    networkProtocol: nonEmptyString(args["protocol"]),
+                    direction: nonEmptyString(args["direction"]),
+                    action: nonEmptyString(args["action"]),
+                    reason: nonEmptyString(args["reason"]),
+                    ja4: nonEmptyString(args["ja4"]),
+                    minBytesOut: parseInt64(args["min_bytes_out"]),
+                    minBytesIn: parseInt64(args["min_bytes_in"]),
+                    rawIPOnly: (args["raw_ip_only"] as? Bool) ?? false,
+                    suspiciousOnly: (args["suspicious_only"] as? Bool) ?? false,
+                    sortBy: nonEmptyString(args["sort_by"]) ?? "timestamp",
+                    limit: args["limit"] as? Int ?? 100,
+                    offset: args["offset"] as? Int ?? 0
+                )
+                let events = delegate.mcpQueryConnections(filter)
+                let compact = (args["compact"] as? Bool) ?? false
+                if compact {
+                    let iso = ISO8601DateFormatter()
+                    let rows: [[String: Any]] = events.map { e in
+                        var row: [String: Any] = [
+                            "ts": iso.string(from: e.timestamp),
+                            "proc": e.process.name,
+                            "path": e.process.path,
+                            "dir": e.direction,
+                            "target": "\(e.remoteHostname ?? e.remoteIP):\(e.remotePort)",
+                            "ip": e.remoteIP,
+                            "proto": e.networkProtocol,
+                            "action": e.action,
+                            "bytes_out": e.bytesOut,
+                            "bytes_in": e.bytesIn
+                        ]
+                        if let sig = e.process.signingID { row["sig"] = sig }
+                        if let dur = e.durationMs { row["duration_ms"] = dur }
+                        if let r = e.reason { row["reason"] = r }
+                        if let ja4 = e.ja4 { row["ja4"] = ja4 }
+                        if let m = e.httpMethod, let p = e.httpPath { row["http"] = "\(m) \(p)" }
+                        if let hint = e.protocolHint { row["hint"] = hint }
+                        if let dc = e.dnsCorrelated { row["dns_corr"] = dc }
+                        return row
+                    }
+                    return toolJSON(["connections": rows, "count": rows.count, "offset": filter.offset])
+                }
+                struct Resp: Encodable { let connections: [ConnectionEvent]; let count: Int; let offset: Int }
+                return toolEncodable(Resp(connections: events, count: events.count, offset: filter.offset))
+
+            case "snatch_query_dns":
+                let (since, until) = parseTimeWindow(args: args, defaultHours: nil)
+                let filter = DNSQueryFilter(
+                    since: since,
+                    until: until,
+                    domain: nonEmptyString(args["domain"]),
+                    process: nonEmptyString(args["process"]),
+                    qtype: nonEmptyString(args["qtype"]),
+                    rcode: nonEmptyString(args["rcode"]),
+                    action: nonEmptyString(args["action"]),
+                    minEntropy: parseDouble(args["min_entropy"]),
+                    minLabelLength: args["min_label_length"] as? Int,
+                    nxdomainOnly: (args["nxdomain_only"] as? Bool) ?? false,
+                    limit: args["limit"] as? Int ?? 100,
+                    offset: args["offset"] as? Int ?? 0
+                )
+                let entries = delegate.mcpQueryDNS(filter)
+                struct Resp: Encodable { let queries: [DNSLogEntry]; let count: Int; let offset: Int }
+                return toolEncodable(Resp(queries: entries, count: entries.count, offset: filter.offset))
+
+            case "snatch_traffic_summary":
+                let (sinceOpt, untilOpt) = parseTimeWindow(args: args, defaultHours: 24)
+                let query = TrafficSummaryQuery(
+                    since: sinceOpt ?? Date().addingTimeInterval(-86_400),
+                    until: untilOpt ?? Date(),
+                    groupBy: nonEmptyString(args["group_by"]) ?? "process",
+                    process: nonEmptyString(args["process"]),
+                    domain: nonEmptyString(args["domain"]),
+                    action: nonEmptyString(args["action"]),
+                    direction: nonEmptyString(args["direction"]),
+                    sortBy: nonEmptyString(args["sort_by"]) ?? "total_bytes",
+                    limit: args["limit"] as? Int ?? 50
+                )
+                let rows = delegate.mcpTrafficSummary(query)
+                let iso = ISO8601DateFormatter()
+                return toolJSON([
+                    "group_by": query.groupBy,
+                    "since": iso.string(from: query.since),
+                    "until": iso.string(from: query.until),
+                    "count": rows.count,
+                    "rows": rows
+                ])
+
+            case "snatch_anomalies":
+                let (sinceOpt, untilOpt) = parseTimeWindow(args: args, defaultHours: 24)
+                var cats: Set<String>?
+                if let rawCats = args["categories"] as? [String], !rawCats.isEmpty {
+                    cats = Set(rawCats.map { $0.lowercased() })
+                }
+                let query = AnomalyQuery(
+                    since: sinceOpt ?? Date().addingTimeInterval(-86_400),
+                    until: untilOpt ?? Date(),
+                    categories: cats,
+                    minExfilBytes: parseInt64(args["min_exfil_bytes"]) ?? (5 * 1024 * 1024),
+                    minBeaconHits: args["min_beacon_hits"] as? Int ?? 6,
+                    limitPerCategory: args["limit_per_category"] as? Int ?? 25
+                )
+                return toolJSON(delegate.mcpDetectAnomalies(query))
+
+            case "snatch_process_timeline":
+                let proc = nonEmptyString(args["process"])
+                let pid = (args["pid"] as? Int).map { Int32($0) }
+                guard proc != nil || pid != nil else {
+                    return toolError("Provide at least one of 'process' or 'pid'")
+                }
+                let (sinceOpt, untilOpt) = parseTimeWindow(args: args, defaultHours: 24)
+                let limit = args["limit"] as? Int ?? 100
+                return toolJSON(delegate.mcpProcessTimeline(
+                    process: proc,
+                    pid: pid,
+                    since: sinceOpt ?? Date().addingTimeInterval(-86_400),
+                    until: untilOpt ?? Date(),
+                    limit: limit
+                ))
+
+            case "snatch_active_connections":
+                let limit = min(max(args["limit"] as? Int ?? 100, 1), 500)
+                let active = delegate.mcpActiveConnections(
+                    processFilter: nonEmptyString(args["process"]),
+                    hostFilter: nonEmptyString(args["host"]),
+                    limit: limit
+                )
+                struct Resp: Encodable { let active_connections: [ActiveFlowSnapshot]; let count: Int }
+                return toolEncodable(Resp(active_connections: active, count: active.count))
+
+            case "snatch_listening_sockets":
+                let includeLoopback = (args["include_loopback"] as? Bool) ?? false
+                let sockets = delegate.mcpListeningSockets(includeLoopback: includeLoopback)
+                struct Resp: Encodable { let sockets: [ListeningSocketInfo]; let count: Int }
+                return toolEncodable(Resp(sockets: sockets, count: sockets.count))
+
+            case "snatch_baseline_lookup":
+                let proc = nonEmptyString(args["process"])
+                let host = nonEmptyString(args["host"]) ?? nonEmptyString(args["domain"])
+                let limit = args["limit"] as? Int ?? 50
+                let entries = delegate.mcpBaselineLookup(process: proc, host: host, limit: limit)
+                return toolJSON([
+                    "seen_before": !entries.isEmpty,
+                    "count": entries.count,
+                    "baselines": entries
+                ])
+
+            case "snatch_telemetry_stats":
+                guard let stats = delegate.mcpTelemetryStats() else {
+                    return toolError("Telemetry database not initialized")
+                }
+                return toolEncodable(stats)
+
+            case "snatch_security_sweep":
+                let hours = parseDouble(args["window_hours"]) ?? 24.0
+                let minExfil = parseInt64(args["min_exfil_bytes"]) ?? (5 * 1024 * 1024)
+                let minBeacon = args["min_beacon_hits"] as? Int ?? 6
+                return toolJSON(delegate.mcpSecuritySweep(
+                    windowHours: max(0.25, min(hours, 24.0 * 365.0)),
+                    minExfilBytes: minExfil,
+                    minBeaconHits: minBeacon
+                ))
 
             case "snatch_inspect_process":
                 guard let path = args["path"] as? String, !path.isEmpty else {
@@ -341,6 +546,47 @@ public final class MCPHandler {
         guard let str = value as? String else { return nil }
         let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func parseInt64(_ value: Any?) -> Int64? {
+        if let n = value as? Int64 { return n }
+        if let n = value as? Int { return Int64(n) }
+        if let n = value as? Double { return Int64(n) }
+        if let s = value as? String { return Int64(s) }
+        return nil
+    }
+
+    private func parseDouble(_ value: Any?) -> Double? {
+        if let d = value as? Double { return d }
+        if let n = value as? Int { return Double(n) }
+        if let s = value as? String { return Double(s) }
+        return nil
+    }
+
+    private func parseUInt16(_ value: Any?) -> UInt16? {
+        guard let n = parseInt64(value), n > 0, n <= 65535 else { return nil }
+        return UInt16(n)
+    }
+
+    private func parseISO8601(_ raw: String?) -> Date? {
+        guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else { return nil }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = iso.date(from: s) { return d }
+        let basic = ISO8601DateFormatter()
+        return basic.date(from: s)
+    }
+
+    private func parseTimeWindow(args: [String: Any], defaultHours: Double?) -> (Date?, Date?) {
+        let until = parseISO8601(nonEmptyString(args["until"]))
+        var since = parseISO8601(nonEmptyString(args["since"]))
+        if since == nil, let hours = parseDouble(args["since_hours"]), hours > 0 {
+            since = (until ?? Date()).addingTimeInterval(-hours * 3600.0)
+        }
+        if since == nil, let defaultHours {
+            since = (until ?? Date()).addingTimeInterval(-defaultHours * 3600.0)
+        }
+        return (since, until)
     }
 
     private func successResponse(id: Any, result: [String: Any]) -> [String: Any] {
@@ -639,6 +885,175 @@ public final class MCPHandler {
                 "required": ["action"]
             ],
             "annotations": ["readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true]
+        ],
+        [
+            "name": "snatch_security_sweep",
+            "description": "Run a comprehensive, single-call security assessment over the persistent SQLite telemetry database and live sockets. Checks firewall/DNS/VPN posture, 10 anomaly vectors (first-seen external destinations, data exfiltration/upload ratio outliers, C2 beaconing periodicity, DNS tunneling/DGA/NXDOMAIN spikes, DNS bypass/hardcoded DoH, binary hash/signing drift, suspicious/unsigned/LOLBin processes, port scanning, deny bursts, inbound connections), top talkers, top denied targets, live listening sockets, and high-volume active flows.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "window_hours": ["type": "number", "description": "Lookback window in hours (default 24, max 8760)"],
+                    "min_exfil_bytes": ["type": "integer", "description": "Minimum outbound bytes to flag an exfiltration candidate (default 5242880 = 5 MiB)"],
+                    "min_beacon_hits": ["type": "integer", "description": "Minimum repeated connections to evaluate C2 beaconing jitter (default 6)"]
+                ]
+            ],
+            "annotations": ["readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_query_connections",
+            "description": "Query persistent connection history (up to 30 days of granular flows with bytes_out, bytes_in, duration_ms, JA4 TLS fingerprint, TLS ALPN/version, query-stripped HTTP method/path/UA, protocol hints, DNS correlation, full process ancestry, and binary SHA-256). Use compact: true for large sweeps.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "since": ["type": "string", "description": "ISO-8601 start timestamp"],
+                    "until": ["type": "string", "description": "ISO-8601 end timestamp"],
+                    "since_hours": ["type": "number", "description": "Convenience lookback in hours (used when since is omitted)"],
+                    "process": ["type": "string", "description": "Substring match on process name, path, signing ID, or command line"],
+                    "signing_id": ["type": "string"],
+                    "team_id": ["type": "string"],
+                    "host": ["type": "string", "description": "Substring match on hostname or remote IP"],
+                    "domain": ["type": "string", "description": "Registrable domain or hostname match"],
+                    "ip": ["type": "string", "description": "Exact remote IP"],
+                    "port": ["type": "integer"],
+                    "protocol": ["type": "string", "enum": ["tcp", "udp", "icmp", "any"]],
+                    "direction": ["type": "string", "enum": ["outbound", "inbound"]],
+                    "action": ["type": "string", "description": "allowed, denied, timed_out_allowed, timed_out_denied"],
+                    "reason": ["type": "string", "description": "Substring match on rule/decision reason"],
+                    "ja4": ["type": "string", "description": "Substring match on JA4 TLS fingerprint"],
+                    "min_bytes_out": ["type": "integer"],
+                    "min_bytes_in": ["type": "integer"],
+                    "raw_ip_only": ["type": "boolean", "description": "Only return flows with no hostname / no DNS correlation"],
+                    "suspicious_only": ["type": "boolean", "description": "Only return unsigned/ad-hoc, denied, suspicious path, or flagged flows"],
+                    "sort_by": ["type": "string", "enum": ["timestamp", "bytes_out", "bytes_in", "duration"]],
+                    "limit": ["type": "integer", "description": "Max rows (default 100, max 500)"],
+                    "offset": ["type": "integer", "description": "Pagination offset"],
+                    "compact": ["type": "boolean", "description": "Return compact summary objects instead of full nested ProcessIdentity structs"]
+                ]
+            ],
+            "annotations": ["readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_query_dns",
+            "description": "Query persistent DNS history (up to 30 days) with RCODE, CNAME chains, TTL, packet sizes, and subdomain Shannon entropy / label metrics for DNS tunneling and DGA hunting.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "since": ["type": "string", "description": "ISO-8601 start timestamp"],
+                    "until": ["type": "string", "description": "ISO-8601 end timestamp"],
+                    "since_hours": ["type": "number"],
+                    "domain": ["type": "string", "description": "Substring match on queried domain"],
+                    "process": ["type": "string", "description": "Substring match on process name, path, or signing ID"],
+                    "qtype": ["type": "string", "description": "DNS query type: A, AAAA, TXT, CNAME, HTTPS, SRV, etc."],
+                    "rcode": ["type": "string", "description": "DNS response code: NOERROR, NXDOMAIN, SERVFAIL, REFUSED, TIMEOUT"],
+                    "action": ["type": "string", "description": "forwarded, blocked, local_passthrough, error"],
+                    "min_entropy": ["type": "number", "description": "Filter for subdomain Shannon entropy >= value (e.g. 3.6 for tunneling/DGA)"],
+                    "min_label_length": ["type": "integer", "description": "Filter for max DNS label length >= value (e.g. 32)"],
+                    "nxdomain_only": ["type": "boolean", "description": "Only unblocked NXDOMAIN responses"],
+                    "limit": ["type": "integer", "description": "Max rows (default 100, max 500)"],
+                    "offset": ["type": "integer"]
+                ]
+            ],
+            "annotations": ["readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_traffic_summary",
+            "description": "Aggregated traffic statistics over any window up to 1 full year (uses granular flows for recent windows and hourly rollups for long windows). Group by process, domain, ip, port, hour, or day.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "since": ["type": "string", "description": "ISO-8601 start timestamp"],
+                    "until": ["type": "string", "description": "ISO-8601 end timestamp"],
+                    "since_hours": ["type": "number", "description": "Lookback in hours (default 24; up to 8760 for 1 year)"],
+                    "group_by": ["type": "string", "enum": ["process", "domain", "ip", "port", "hour", "day"], "description": "Grouping dimension (default: process)"],
+                    "process": ["type": "string"],
+                    "domain": ["type": "string"],
+                    "action": ["type": "string"],
+                    "direction": ["type": "string", "enum": ["outbound", "inbound"]],
+                    "sort_by": ["type": "string", "enum": ["total_bytes", "bytes_out", "bytes_in", "connects", "denies", "last_seen"]],
+                    "limit": ["type": "integer", "description": "Max rows (default 50, max 200)"]
+                ]
+            ],
+            "annotations": ["readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_anomalies",
+            "description": "Run targeted threat-vector anomaly detectors over persistent telemetry: first_seen, exfiltration, beaconing, dns_tunneling, dns_bypass, binary_drift, suspicious_procs, port_scan, deny_bursts, and inbound.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "since": ["type": "string"],
+                    "until": ["type": "string"],
+                    "since_hours": ["type": "number", "description": "Lookback in hours (default 24)"],
+                    "categories": [
+                        "type": "array",
+                        "items": ["type": "string", "enum": ["first_seen", "exfiltration", "beaconing", "dns_tunneling", "dns_bypass", "binary_drift", "suspicious_procs", "port_scan", "deny_bursts", "inbound"]],
+                        "description": "Optional subset of detectors to run (default: all 10)"
+                    ],
+                    "min_exfil_bytes": ["type": "integer"],
+                    "min_beacon_hits": ["type": "integer"],
+                    "limit_per_category": ["type": "integer", "description": "Max findings per category (default 25, max 100)"]
+                ]
+            ],
+            "annotations": ["readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_process_timeline",
+            "description": "Deep-dive investigation bundle for a single process or PID: identity, signing, observed binary SHA-256 history (for tamper checks), lifetime domain baseline, recent DNS queries, and recent connections with bytes/JA4/HTTP metadata.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "process": ["type": "string", "description": "Process name, path, signing ID, or stable_key"],
+                    "pid": ["type": "integer", "description": "Specific PID to inspect"],
+                    "since": ["type": "string"],
+                    "until": ["type": "string"],
+                    "since_hours": ["type": "number", "description": "Lookback in hours (default 24)"],
+                    "limit": ["type": "integer", "description": "Max connections and DNS rows each (default 100, max 300)"]
+                ]
+            ],
+            "annotations": ["readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_active_connections",
+            "description": "List live currently open network flows tracked by Snatch's System Extension with running bytes_out, bytes_in, duration_ms, JA4, and VPN status.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "process": ["type": "string", "description": "Optional filter on process name, path, or signing ID"],
+                    "host": ["type": "string", "description": "Optional filter on hostname or remote IP"],
+                    "limit": ["type": "integer", "description": "Max active flows (default 100, max 500)"]
+                ]
+            ],
+            "annotations": ["readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_listening_sockets",
+            "description": "Inspect live TCP LISTEN and bound UDP sockets across running processes on this Mac (with PID, binary path, signing ID, Team ID, ad-hoc flag, bind address, and port) to spot exposed services or unauthorized backdoors.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "include_loopback": ["type": "boolean", "description": "Include 127.0.0.1 / ::1 loopback listeners (default: false, showing only externally/LAN-exposed listeners)"]
+                ]
+            ],
+            "annotations": ["readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_baseline_lookup",
+            "description": "Check permanent seen_pairs history to answer whether a process has ever communicated with a domain/IP before, when it was first seen, lifetime byte totals, ports, and JA4 fingerprints.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "process": ["type": "string", "description": "Process name, path, signing ID, or stable_key"],
+                    "host": ["type": "string", "description": "Hostname, registrable domain, or IP"],
+                    "limit": ["type": "integer", "description": "Max baseline rows (default 50, max 200)"]
+                ]
+            ],
+            "annotations": ["readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
+        ],
+        [
+            "name": "snatch_telemetry_stats",
+            "description": "Inspect the persistent SQLite telemetry database health: file path, disk usage vs cap, retention policy, row counts across raw/hourly/baseline tiers, earliest/latest timestamps, and total bytes recorded.",
+            "inputSchema": ["type": "object", "properties": [:]],
+            "annotations": ["readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
         ]
     ]
 
@@ -646,7 +1061,12 @@ public final class MCPHandler {
         let lsHelper = Bundle.main.url(forResource: "import-littlesnitch", withExtension: "py")?.path
             ?? "/Applications/Snatch.app/Contents/Resources/import-littlesnitch.py"
         return """
-        Snatch controls a local macOS application firewall, encrypted DNS proxy, and built-in native WireGuard VPN.
+        Snatch controls a local macOS application firewall, encrypted DNS proxy, built-in native WireGuard VPN, and persistent 3-tier SQLite telemetry store (~/.config/snatch/telemetry.db: 30d granular flows/DNS + 1y hourly rollups + permanent novelty & binary-hash baselines).
+
+        Security sweeps & threat assessments:
+        1. Start with `snatch_security_sweep(window_hours: 24)` for a single-call executive posture + 10-vector anomaly scan (first-seen domains, exfiltration/upload ratio outliers, C2 beaconing, DNS tunneling/DGA/NXDOMAIN spikes, DNS bypass/raw-IP/hardcoded DoH, binary hash/signing drift, suspicious/unsigned/LOLBin processes, port scans, deny bursts, inbound connections, live listening sockets, top talkers).
+        2. Drill into any flagged process with `snatch_process_timeline`, inspect binaries on disk with `snatch_inspect_process`, check historical novelty with `snatch_baseline_lookup`, and filter raw flows/DNS with `snatch_query_connections` (`compact: true`) and `snatch_query_dns`.
+        3. Use `snatch_traffic_summary` for 24h-to-1y rollups and `snatch_active_connections` + `snatch_listening_sockets` for live socket state.
 
         WireGuard VPN setup (if the user asks):
         1. Snatch has a built-in native WireGuard tunnel (embedded wireguard-go inside its System Extension) — no Homebrew, wg-quick, or sudo is needed.

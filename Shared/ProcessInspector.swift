@@ -25,10 +25,24 @@ public enum ProcessInspector {
     private static let cacheTTLSeconds: CFAbsoluteTime = 120.0
     private static let maxCacheEntries = 1024
 
+    private struct BinaryHashCacheKey: Hashable {
+        let dev: dev_t
+        let ino: ino_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let size: off_t
+    }
+    private static let hashCacheLock = NSLock()
+    private static var binaryHashCache: [BinaryHashCacheKey: String] = [:]
+    private static let maxHashCacheEntries = 1024
+
     public static func clearCache() {
         cacheLock.lock()
         identityCache.removeAll(keepingCapacity: false)
         cacheLock.unlock()
+        hashCacheLock.lock()
+        binaryHashCache.removeAll(keepingCapacity: false)
+        hashCacheLock.unlock()
     }
 
     /// Resolves an audit token (from NEFilterFlow or NEAppProxyFlow) into a rich ProcessIdentity.
@@ -64,6 +78,7 @@ public enum ProcessInspector {
             raw.load(as: audit_token_t.self)
         }
         let pid = audit_token_to_pid(token)
+        let uid = audit_token_to_euid(token)
         let resolvedPath = pathForPID(pid)
         let path = resolvedPath ?? "<pid:\(pid)>"
         let name = URL(fileURLWithPath: path).lastPathComponent
@@ -71,6 +86,7 @@ public enum ProcessInspector {
         let parentPID = parentPIDForPID(pid)
         let parentPath = parentPID.flatMap { pathForPID($0) }
         let parentName = parentPath.map { URL(fileURLWithPath: $0).lastPathComponent }
+        let ancestry = ancestryForPID(pid)
 
         var responsiblePath: String?
         if let respData = normalizedResp {
@@ -80,7 +96,9 @@ public enum ProcessInspector {
         }
 
         let codeSign = signingInfo(forAuditTokenData: tokenData)
-        let cmdLine = commandLineForPID(pid)
+        let rawCmd = commandLineForPID(pid)
+        let cmdLine = rawCmd.map { redactSensitiveCommandLine($0) }
+        let sha256 = resolvedPath.flatMap { cachedBinarySHA256(forPath: $0) }
 
         let identity = ProcessIdentity(
             pid: pid,
@@ -95,7 +113,10 @@ public enum ProcessInspector {
             parentPath: parentPath,
             parentName: parentName,
             responsiblePath: responsiblePath,
-            commandLine: cmdLine
+            commandLine: cmdLine,
+            uid: uid,
+            ancestry: ancestry.isEmpty ? nil : ancestry,
+            binarySHA256: sha256
         )
 
         // Only cache live processes whose path resolved cleanly.
@@ -261,6 +282,249 @@ public enum ProcessInspector {
         let ret = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
         guard ret == size, info.pbi_ppid > 0 else { return nil }
         return Int32(info.pbi_ppid)
+    }
+
+    /// Walks `ppid` up to launchd (max 8 hops) and returns process names ordered root-first,
+    /// e.g. `["launchd", "Terminal", "zsh", "npm", "node"]`.
+    public static func ancestryForPID(_ pid: Int32, maxDepth: Int = 8) -> [String] {
+        guard pid > 1 else { return [] }
+        var chain: [String] = []
+        var visited = Set<Int32>([pid])
+        var cursor = parentPIDForPID(pid)
+        for _ in 0..<maxDepth {
+            guard let current = cursor, current > 0, !visited.contains(current) else { break }
+            visited.insert(current)
+            if let p = pathForPID(current) {
+                chain.append(URL(fileURLWithPath: p).lastPathComponent)
+            } else if current == 1 {
+                chain.append("launchd")
+            } else {
+                chain.append("pid:\(current)")
+            }
+            if current == 1 { break }
+            cursor = parentPIDForPID(current)
+        }
+        return chain.reversed()
+    }
+
+    /// Fast stat-keyed SHA-256 cache for hot-path binary tamper/drift detection.
+    /// Skips non-regular files and binaries larger than `maxHotPathBinaryHashBytes`.
+    public static func cachedBinarySHA256(forPath path: String) -> String? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        guard (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        guard st.st_size > 0 && Int64(st.st_size) <= SharedConstants.maxHotPathBinaryHashBytes else {
+            return nil
+        }
+
+        let key = BinaryHashCacheKey(
+            dev: st.st_dev,
+            ino: st.st_ino,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec,
+            size: st.st_size
+        )
+
+        hashCacheLock.lock()
+        if let cached = binaryHashCache[key] {
+            hashCacheLock.unlock()
+            return cached
+        }
+        hashCacheLock.unlock()
+
+        guard let digest = computeSHA256(url: URL(fileURLWithPath: path)) else { return nil }
+
+        hashCacheLock.lock()
+        if binaryHashCache.count >= maxHashCacheEntries {
+            binaryHashCache.removeAll(keepingCapacity: true)
+        }
+        binaryHashCache[key] = digest
+        hashCacheLock.unlock()
+        return digest
+    }
+
+    /// Redacts obvious bearer tokens, API keys, passwords, and basic-auth credentials from argv
+    /// before storing in persistent telemetry so secrets do not end up in agent query outputs.
+    public static func redactSensitiveCommandLine(_ cmd: String) -> String {
+        var out = cmd
+
+        // 1. Basic-auth URLs: scheme://user:pass@host -> scheme://user:<redacted>@host
+        if let regex = try? NSRegularExpression(pattern: "([a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:@/]+:)([^\\s@/]+)(@)", options: []) {
+            let range = NSRange(out.startIndex..., in: out)
+            out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "$1<redacted>$3")
+        }
+
+        // 2. Bearer / Basic auth tokens: "Bearer xyz..." -> "Bearer <redacted>"
+        if let regex = try? NSRegularExpression(pattern: "(?i)\\b(Bearer|Basic)\\s+([A-Za-z0-9._~+/=-]{8,})", options: []) {
+            let range = NSRange(out.startIndex..., in: out)
+            out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "$1 <redacted>")
+        }
+
+        // 3. Flag/env assignments containing secret keywords: --token=abc, API_KEY=xyz, -p secret
+        if let regex = try? NSRegularExpression(
+            pattern: "(?i)((?:--?(?:token|api[-_]?key|secret|password|passwd|auth|bearer|private[-_]?key)|[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|API_KEY|AUTH_KEY)))(?:=|\\s+)([^\\s\"']+|\"[^\"]*\"|'[^']*')",
+            options: []
+        ) {
+            let range = NSRange(out.startIndex..., in: out)
+            out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "$1=<redacted>")
+        }
+
+        // 4. Known provider key prefixes (sk-..., ghp_..., xoxb-..., etc.)
+        if let regex = try? NSRegularExpression(pattern: "\\b(sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[0-9A-Z]{16})\\b", options: []) {
+            let range = NSRange(out.startIndex..., in: out)
+            out = regex.stringByReplacingMatches(in: out, options: [], range: range, withTemplate: "<redacted>")
+        }
+
+        return out
+    }
+
+    /// Enumerates live TCP LISTEN and bound UDP sockets across visible processes on the Mac
+    /// (for security sweeps to identify exposed services, backdoors, or unsigned listeners).
+    public static func inspectListeningSockets(includeLoopback: Bool = false) -> [ListeningSocketInfo] {
+        let countGuess = proc_listallpids(nil, 0)
+        guard countGuess > 0 else { return [] }
+        let capacity = Int(countGuess) + 64
+        var pids = [pid_t](repeating: 0, count: capacity)
+        let bytesWritten = proc_listallpids(&pids, Int32(capacity * MemoryLayout<pid_t>.stride))
+        guard bytesWritten > 0 else { return [] }
+        let pidCount = Int(bytesWritten) / MemoryLayout<pid_t>.stride
+
+        var results: [ListeningSocketInfo] = []
+        var seenKeys = Set<String>()
+        var staticSignCache: [String: SigningSummary] = [:]
+
+        for idx in 0..<pidCount {
+            let pid = pids[idx]
+            guard pid > 0 else { continue }
+            let fdBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
+            guard fdBytes > 0 else { continue }
+            let fdCount = Int(fdBytes) / MemoryLayout<proc_fdinfo>.stride
+            var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: fdCount)
+            let actualBytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, fdBytes)
+            guard actualBytes > 0 else { continue }
+            let actualCount = Int(actualBytes) / MemoryLayout<proc_fdinfo>.stride
+
+            var bsdInfo = proc_bsdinfo()
+            let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+            let hasBSD = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, bsdSize) == bsdSize
+            let uid: UInt32? = hasBSD ? bsdInfo.pbi_uid : nil
+
+            var cachedProcPath: String?
+            var resolvedProc = false
+
+            for fdIdx in 0..<actualCount {
+                let fd = fds[fdIdx]
+                guard fd.proc_fdtype == PROX_FDTYPE_SOCKET else { continue }
+                var si = socket_fdinfo()
+                let siSize = Int32(MemoryLayout<socket_fdinfo>.size)
+                let ret = proc_pidfdinfo(pid, fd.proc_fd, PROC_PIDFDSOCKETINFO, &si, siSize)
+                guard ret == siSize else { continue }
+
+                let family = si.psi.soi_family
+                guard family == AF_INET || family == AF_INET6 else { continue }
+
+                let protoName: String
+                let ini: in_sockinfo
+                if si.psi.soi_kind == SOCKINFO_TCP {
+                    // Only TCP sockets in LISTEN state (TSI_S_LISTEN == 1)
+                    guard si.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN else { continue }
+                    protoName = "tcp"
+                    ini = si.psi.soi_proto.pri_tcp.tcpsi_ini
+                } else if si.psi.soi_kind == SOCKINFO_IN {
+                    // Bound UDP socket with non-zero local port and no connected peer
+                    guard si.psi.soi_protocol == IPPROTO_UDP else { continue }
+                    ini = si.psi.soi_proto.pri_in
+                    let fport = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_fport))
+                    guard fport == 0 else { continue }
+                    protoName = "udp"
+                } else {
+                    continue
+                }
+
+                let localPort = UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_lport))
+                guard localPort > 0 else { continue }
+
+                let localAddr: String
+                let isWildcard: Bool
+                if family == AF_INET {
+                    var v4 = ini.insi_laddr.ina_46.i46a_addr4
+                    var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                    localAddr = inet_ntop(AF_INET, &v4, &buf, socklen_t(INET_ADDRSTRLEN)) != nil
+                        ? String(cString: buf)
+                        : "0.0.0.0"
+                    isWildcard = (localAddr == "0.0.0.0")
+                } else {
+                    var v6 = ini.insi_laddr.ina_6
+                    var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                    localAddr = inet_ntop(AF_INET6, &v6, &buf, socklen_t(INET6_ADDRSTRLEN)) != nil
+                        ? String(cString: buf)
+                        : "::"
+                    isWildcard = (localAddr == "::")
+                }
+
+                let isLoopback = !isWildcard && RuleEngine.isLoopbackIP(localAddr)
+                if isLoopback && !includeLoopback { continue }
+
+                let dedupKey = "\(pid)|\(protoName)|\(localAddr)|\(localPort)"
+                guard seenKeys.insert(dedupKey).inserted else { continue }
+
+                if !resolvedProc {
+                    cachedProcPath = pathForPID(pid)
+                    resolvedProc = true
+                }
+                let procPath = cachedProcPath ?? "<pid:\(pid)>"
+                let procName = URL(fileURLWithPath: procPath).lastPathComponent
+
+                let sign: SigningSummary
+                if let existing = staticSignCache[procPath] {
+                    sign = existing
+                } else if let p = cachedProcPath {
+                    let s = staticSigningInfo(forPath: p)
+                    staticSignCache[procPath] = s
+                    sign = s
+                } else {
+                    sign = SigningSummary()
+                }
+
+                results.append(ListeningSocketInfo(
+                    pid: pid,
+                    processName: procName,
+                    processPath: procPath,
+                    signingID: sign.signingID,
+                    teamID: sign.teamID,
+                    isPlatformBinary: sign.isPlatformBinary,
+                    isAdHocSigned: sign.isAdHocSigned,
+                    uid: uid,
+                    networkProtocol: protoName,
+                    localAddress: localAddr,
+                    localPort: localPort,
+                    isLoopback: isLoopback,
+                    isWildcardBind: isWildcard
+                ))
+            }
+        }
+
+        return results.sorted {
+            if $0.isWildcardBind != $1.isWildcardBind { return $0.isWildcardBind }
+            if $0.localPort != $1.localPort { return $0.localPort < $1.localPort }
+            return $0.processName < $1.processName
+        }
+    }
+
+    private static func staticSigningInfo(forPath path: String) -> SigningSummary {
+        let url = URL(fileURLWithPath: path)
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess,
+              let code = staticCode else {
+            return SigningSummary()
+        }
+        var infoCF: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
+        guard SecCodeCopySigningInformation(code, flags, &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any] else {
+            return SigningSummary()
+        }
+        return parseSigningDictionary(info)
     }
 
     /// Extracts the enclosing `.../Pine.app/` bundle prefix when `path` lives inside a

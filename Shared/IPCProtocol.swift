@@ -12,6 +12,7 @@ import Foundation
     func submitDecision(_ jsonData: Data, reply: @escaping (Bool) -> Void)
     func fetchStats(reply: @escaping (Data?) -> Void)
     func fetchSnapshot(reply: @escaping (Data?) -> Void)
+    func fetchActiveFlows(reply: @escaping (Data?) -> Void)
 }
 
 /// Callback methods exported by the Snatch Host App to the Network System Extension over XPC.
@@ -20,4 +21,5 @@ import Foundation
     func didResolvePendingFlow(_ pendingID: String, action: String, reason: String)
     func didRecordConnection(_ jsonData: Data)
     func didRecordDNSQuery(_ jsonData: Data)
+    func didReceiveTelemetryBatch(_ jsonData: Data)
 }

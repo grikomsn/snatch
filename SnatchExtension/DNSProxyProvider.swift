@@ -252,6 +252,8 @@ final class DNSProxyProvider: NEDNSProxyProvider {
         let question = DNSWireParser.parseQuestion(from: queryData)
         let domain = question?.domain ?? "<unknown>"
         let qtype = question?.qtypeName ?? "?"
+        let metrics = DNSDomainMetrics.analyze(domain)
+        let queryBytes = queryData.count
         let (dnsConfig, blockReason) = ExtensionCore.shared.dnsConfigAndBlockReason(for: question?.domain)
 
         // 1. Check DNS blocklist (manual + subscribed lists, respecting allowlist)
@@ -263,9 +265,15 @@ final class DNSProxyProvider: NEDNSProxyProvider {
                 queryType: qtype,
                 process: process,
                 action: "blocked",
+                rcode: "NXDOMAIN",
                 upstream: blockReason,
                 resolvedIPs: [],
-                latencyMs: latencyMs
+                latencyMs: latencyMs,
+                queryBytes: queryBytes,
+                responseBytes: blocked?.count,
+                subdomainEntropy: metrics.subdomainEntropy,
+                maxLabelLength: metrics.maxLabelLength,
+                labelCount: metrics.labelCount
             ))
             completion(blocked)
             return
@@ -280,9 +288,14 @@ final class DNSProxyProvider: NEDNSProxyProvider {
                 queryType: qtype,
                 process: process,
                 action: "error",
+                rcode: "SERVFAIL",
                 upstream: "upstream_limit_exceeded",
                 resolvedIPs: [],
-                latencyMs: latencyMs
+                latencyMs: latencyMs,
+                queryBytes: queryBytes,
+                subdomainEntropy: metrics.subdomainEntropy,
+                maxLabelLength: metrics.maxLabelLength,
+                labelCount: metrics.labelCount
             ))
             completion(nil)
             return
@@ -311,6 +324,8 @@ final class DNSProxyProvider: NEDNSProxyProvider {
                     action: "local_passthrough",
                     upstream: synth.upstream,
                     start: start,
+                    queryBytes: queryBytes,
+                    metrics: metrics,
                     responseData: synth.response,
                     completion: completion
                 )
@@ -327,6 +342,8 @@ final class DNSProxyProvider: NEDNSProxyProvider {
                         action: "local_passthrough",
                         upstream: synth.upstream,
                         start: start,
+                        queryBytes: queryBytes,
+                        metrics: metrics,
                         responseData: synth.response,
                         completion: completion
                     )
@@ -339,6 +356,8 @@ final class DNSProxyProvider: NEDNSProxyProvider {
                     action: "local_passthrough",
                     upstream: originalEndpoint.debugDescription,
                     start: start,
+                    queryBytes: queryBytes,
+                    metrics: metrics,
                     responseData: responseData,
                     completion: completion
                 )
@@ -357,6 +376,8 @@ final class DNSProxyProvider: NEDNSProxyProvider {
                     action: responseData != nil ? "forwarded" : "error",
                     upstream: dnsConfig.dohURL,
                     start: start,
+                    queryBytes: queryBytes,
+                    metrics: metrics,
                     responseData: responseData,
                     completion: completion
                 )
@@ -376,6 +397,8 @@ final class DNSProxyProvider: NEDNSProxyProvider {
                     action: responseData != nil ? "forwarded" : "error",
                     upstream: "tls://\(dnsConfig.dotHost):\(dnsConfig.dotPort)",
                     start: start,
+                    queryBytes: queryBytes,
+                    metrics: metrics,
                     responseData: responseData,
                     completion: completion
                 )
@@ -390,6 +413,8 @@ final class DNSProxyProvider: NEDNSProxyProvider {
                     action: "local_passthrough",
                     upstream: originalEndpoint.debugDescription,
                     start: start,
+                    queryBytes: queryBytes,
+                    metrics: metrics,
                     responseData: responseData,
                     completion: completion
                 )
@@ -404,6 +429,8 @@ final class DNSProxyProvider: NEDNSProxyProvider {
         action: String,
         upstream: String,
         start: CFAbsoluteTime,
+        queryBytes: Int,
+        metrics: DNSDomainMetrics,
         responseData: Data?,
         completion: @escaping (Data?) -> Void
     ) {
@@ -411,12 +438,20 @@ final class DNSProxyProvider: NEDNSProxyProvider {
         upstreamLimiter.release()
         let latencyMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
         var resolvedIPs: [String] = []
-        if let responseData {
-            let answers = DNSWireParser.parseAnswerIPs(from: responseData)
-            for ans in answers {
+        var cnames: [String] = []
+        var minTTL: UInt32?
+        var rcodeName: String?
+
+        if let responseData, let parsed = DNSWireParser.parseResponse(from: responseData) {
+            rcodeName = parsed.rcodeName
+            cnames = parsed.cnames
+            minTTL = parsed.minTTL
+            for ans in parsed.answers {
                 resolvedIPs.append(ans.ip)
                 ExtensionCore.shared.recordDNSResolution(domain: ans.domain, ip: ans.ip, ttl: ans.ttl)
             }
+        } else if responseData == nil {
+            rcodeName = "TIMEOUT"
         }
 
         ExtensionCore.shared.recordDNS(DNSLogEntry(
@@ -424,9 +459,17 @@ final class DNSProxyProvider: NEDNSProxyProvider {
             queryType: qtype,
             process: process,
             action: action,
+            rcode: rcodeName,
             upstream: upstream,
             resolvedIPs: resolvedIPs,
-            latencyMs: latencyMs
+            cnames: cnames.isEmpty ? nil : cnames,
+            minTTL: minTTL,
+            latencyMs: latencyMs,
+            queryBytes: queryBytes,
+            responseBytes: responseData?.count,
+            subdomainEntropy: metrics.subdomainEntropy,
+            maxLabelLength: metrics.maxLabelLength,
+            labelCount: metrics.labelCount
         ))
         completion(responseData)
     }

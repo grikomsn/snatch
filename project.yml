@@ -14,8 +14,8 @@ settings:
     MACOSX_DEPLOYMENT_TARGET: "15.0"
     ENABLE_HARDENED_RUNTIME: YES
     GENERATE_INFOPLIST_FILE: NO
-    CURRENT_PROJECT_VERSION: "16"
-    OTHER_LDFLAGS: "$(inherited) -lbsm"
+    CURRENT_PROJECT_VERSION: "18"
+    OTHER_LDFLAGS: "$(inherited) -lbsm -lsqlite3"
 
 targets:
   Snatch:
