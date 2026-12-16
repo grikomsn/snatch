@@ -90,6 +90,7 @@ targets:
       - path: SnatchApp/BlocklistManager.swift
       - path: SnatchApp/ExtensionClient.swift
       - path: SnatchApp/WireGuardManager.swift
+      - path: SnatchApp/MenuBarIconPreference.swift
       - path: Tests
     settings:
       base:

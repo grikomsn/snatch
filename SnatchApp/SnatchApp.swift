@@ -6,6 +6,8 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 final class AppController: ObservableObject, SnatchControlDelegate {
+    static let shared = AppController()
+
     let ruleStore: RuleStore
     let telemetryStore: TelemetryStore
     let extensionManager: SystemExtensionManager
@@ -23,6 +25,9 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     @Published var sseClientCount = 0
     @Published var isPineRunning = false
     @Published var launchAtLogin = false
+    @Published var showMenuBarIcon = MenuBarIconPreference().isVisible {
+        didSet { MenuBarIconPreference().isVisible = showMenuBarIcon }
+    }
     @Published var serverError: String?
 
     /// Cached on-demand telemetry for MCP queries; never `@Published` because the
@@ -48,7 +53,8 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     private var auditDigestTimer: Timer?
     private var telemetryPruneTimer: Timer?
     private var popoverRefreshTimer: Timer?
-    private var isPopoverVisible = false
+    private var visiblePanels = Set<UUID>()
+    private let panelPresenter = PanelWindowPresenter()
     private var cancellables = Set<AnyCancellable>()
     private var alertCoordinator: ConnectionAlertCoordinator?
 
@@ -431,10 +437,15 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     }
 
     /// Runs lightweight stats + WireGuard polling only while the menu bar popover
-    /// is open so Snatch.app stays completely idle in the background.
-    func setPopoverVisible(_ visible: Bool) {
-        guard isPopoverVisible != visible else { return }
-        isPopoverVisible = visible
+    /// or the standalone panel is open so Snatch.app stays completely idle in the background.
+    func setPopoverVisible(_ visible: Bool, id: UUID) {
+        let wasVisible = !visiblePanels.isEmpty
+        if visible {
+            visiblePanels.insert(id)
+        } else {
+            visiblePanels.remove(id)
+        }
+        guard wasVisible == visiblePanels.isEmpty else { return }
         popoverRefreshTimer?.invalidate()
         popoverRefreshTimer = nil
 
@@ -739,6 +750,26 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             serverError = "Login item error: \(error.localizedDescription)"
         }
         launchAtLogin = (SMAppService.mainApp.status == .enabled)
+    }
+
+    func showPanel() {
+        // The popover is already showing the same content.
+        if showMenuBarIcon && !panelPresenter.isOpen && !visiblePanels.isEmpty { return }
+        panelPresenter.show(controller: self)
+    }
+
+    func setMenuBarIconVisibleFromUI(_ visible: Bool) {
+        if !visible {
+            let alert = NSAlert()
+            alert.messageText = "Hide the menu bar icon?"
+            alert.informativeText = "Snatch keeps running. To open this panel again, open Snatch from Applications or Spotlight.\n\nAsk Me alerts still appear, but you won't see at a glance that Bypass mode is on."
+            alert.addButton(withTitle: "Hide Icon")
+            alert.addButton(withTitle: "Cancel")
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            panelPresenter.close()
+        }
+        showMenuBarIcon = visible
     }
 
     func decideFromUI(
@@ -1479,12 +1510,43 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     }
 }
 
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let controller = AppController.shared
+        guard !CommandLine.arguments.contains("--uninstall") else { return }
+        let event = NSAppleEventManager.shared().currentAppleEvent
+        if MenuBarIconPreference.shouldOpenPanelAtLaunch(
+            iconVisible: controller.showMenuBarIcon,
+            isOpenEvent: event?.eventID == AEEventID(kAEOpenApplication),
+            isLoginItem: event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+                == OSType(keyAELaunchedAsLogInItem)
+        ) {
+            controller.showPanel()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        AppController.shared.showPanel()
+        return false
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+}
+
 @main
 struct SnatchApp: App {
-    @StateObject private var controller = AppController()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var controller = AppController.shared
 
     var body: some Scene {
-        MenuBarExtra {
+        // Without isInserted, SwiftUI quits the app when the icon is removed from the
+        // menu bar. It also writes the value back on updates, so skip equal writes.
+        MenuBarExtra(isInserted: Binding(
+            get: { controller.showMenuBarIcon },
+            set: { if $0 != controller.showMenuBarIcon { controller.showMenuBarIcon = $0 } }
+        )) {
             MenuBarView(controller: controller)
         } label: {
             Label("Snatch", systemImage: menuBarIconName)

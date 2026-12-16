@@ -51,6 +51,7 @@ private struct TranslucentBackdrop: NSViewRepresentable {
 
 struct MenuBarView: View {
     @ObservedObject var controller: AppController
+    @State private var panelID = UUID()
     @State private var copiedFeedback = false
     @State private var copiedMCPFeedback = false
     @State private var copiedTokenFeedback = false
@@ -100,10 +101,10 @@ struct MenuBarView: View {
         .tint(Pmndre.brand)
         .preferredColorScheme(.dark)
         .onAppear {
-            controller.setPopoverVisible(true)
+            controller.setPopoverVisible(true, id: panelID)
         }
         .onDisappear {
-            controller.setPopoverVisible(false)
+            controller.setPopoverVisible(false, id: panelID)
             hoveredMode = nil
             ModeTooltipPresenter.shared.hide()
         }
@@ -1040,6 +1041,10 @@ struct MenuBarView: View {
                 Toggle("Launch at Login", isOn: Binding(
                     get: { controller.launchAtLogin },
                     set: { controller.setLaunchAtLogin($0) }
+                ))
+                Toggle("Show Menu Bar Icon", isOn: Binding(
+                    get: { controller.showMenuBarIcon },
+                    set: { controller.setMenuBarIconVisibleFromUI($0) }
                 ))
                 if controller.wireGuardManager.isAvailable {
                     Toggle("Auto-Connect VPN on Launch", isOn: Binding(
