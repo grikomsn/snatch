@@ -14,11 +14,23 @@ final class PanelWindowPresenter: NSObject, NSWindowDelegate {
             return
         }
 
-        let hosting = NSHostingController(
+        // Resize the panel ourselves, after layout. When a hosting view sizes its own window,
+        // content that grows while the panel is open recurses through layout until it crashes.
+        let hosting = NSHostingView(
             rootView: MenuBarView(controller: controller)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .fixedSize()
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { [weak self] size in
+                    DispatchQueue.main.async { self?.resize(to: size) }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         )
-        hosting.sizingOptions = .preferredContentSize
+        let initialSize = hosting.fittingSize
+        hosting.sizingOptions = []
+        let container = NSView(frame: NSRect(origin: .zero, size: initialSize))
+        hosting.frame = container.bounds
+        hosting.autoresizingMask = [.width, .height]
+        container.addSubview(hosting)
 
         let newPanel = KeyablePanel(
             contentRect: .zero,
@@ -34,9 +46,8 @@ final class PanelWindowPresenter: NSObject, NSWindowDelegate {
         newPanel.hidesOnDeactivate = false
         newPanel.isReleasedWhenClosed = false
         newPanel.appearance = NSAppearance(named: .darkAqua)
-        newPanel.contentViewController = hosting
-        // Size it now; otherwise it is still zero wide when positioned.
-        newPanel.setContentSize(hosting.view.fittingSize)
+        newPanel.contentView = container
+        newPanel.setContentSize(initialSize)
         newPanel.delegate = self
         panel = newPanel
 
@@ -53,7 +64,14 @@ final class PanelWindowPresenter: NSObject, NSWindowDelegate {
         closing.delegate = nil
         closing.orderOut(nil)
         // Drop the content so MenuBarView disappears and its polling stops.
-        closing.contentViewController = nil
+        closing.contentView = nil
+    }
+
+    /// Keeps the top edge in place as the content grows or shrinks.
+    private func resize(to size: CGSize) {
+        guard let panel, size.width > 0, size.height > 0, panel.frame.size != size else { return }
+        let top = panel.frame.maxY
+        panel.setFrame(NSRect(x: panel.frame.minX, y: top - size.height, width: size.width, height: size.height), display: true)
     }
 
     /// Top center, clear of the Ask Me alert's default spot at top right.
