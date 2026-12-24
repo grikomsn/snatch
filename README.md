@@ -54,6 +54,12 @@ Embedded `wireguard-go` (`NEPacketTunnelProvider`) inside the System Extension. 
 
 Turn off **More → Show Menu Bar Icon**. Snatch keeps running, and opening it again from Applications or Spotlight brings the panel back. If the icon doesn't return when you turn it on, check that Snatch is allowed in **System Settings → Menu Bar**, then quit and reopen it.
 
+### Tailscale
+
+When Tailscale is installed, the panel shows its state and an **Exit Node** menu. The menu is disabled while WireGuard VPN is connected, because both claim the default route. Agents can read the state and exit node in `snatch_status`, but can't change them.
+
+Split DNS domains set in the Tailscale admin console resolve through Tailscale instead of Snatch's public resolver. This doesn't apply while WireGuard VPN is connected, when macOS blocks Snatch from reaching Tailscale's resolver.
+
 ### Telemetry & Security Sweeps
 
 Snatch streams flow events, `NEFilterReport` byte/duration stats, and DNS queries in batches from the extension's 8,192-entry staging buffers into a local SQLite WAL database at `~/.config/snatch/telemetry.db` (`0600`, 512 MiB cap, auto-pruned):

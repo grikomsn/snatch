@@ -451,6 +451,12 @@ final class ExtensionCore: NSObject, NSXPCListenerDelegate, SnatchExtensionXPCPr
         stateQueue.sync { nativeVPNRunning }
     }
 
+    /// True if the tailnet resolves `domain` with its own nameservers. False while the native
+    /// VPN runs: NECP then blocks Tailscale's resolver, so the query could only time out.
+    func shouldUseTailscaleSplitDNS(for domain: String) -> Bool {
+        stateQueue.sync { !nativeVPNRunning && tailscaleDNS.isSplitDNSDomain(domain) }
+    }
+
     /// Synthesizes an RFC 1035 DNS answer from the host-synced Tailscale MagicDNS peer table.
     /// Used when `PacketTunnelProvider` is active in the same extension process and macOS NECP
     /// denies `DNSProxyProvider` direct socket access to Tailscale's `utun` (`100.100.100.100`).
