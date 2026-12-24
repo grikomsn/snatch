@@ -480,6 +480,7 @@ struct MenuBarView: View {
         case quad9DoH
         case quad9DoT
         case cloudflareDoH
+        case nextDNS
 
         var id: String { rawValue }
 
@@ -487,7 +488,8 @@ struct MenuBarView: View {
             switch self {
             case .quad9DoH: return "Quad9 DoH"
             case .quad9DoT: return "Quad9 DoT"
-            case .cloudflareDoH: return "Cloudflare DoH"
+            case .cloudflareDoH: return "Cloudflare"
+            case .nextDNS: return "NextDNS"
             }
         }
     }
@@ -501,6 +503,9 @@ struct MenuBarView: View {
             }
             if dns.dohURL.contains("1.1.1.1") || dns.dohURL.contains("cloudflare-dns.com") {
                 return .cloudflareDoH
+            }
+            if NextDNSProfile(dns.dohURL) != nil {
+                return .nextDNS
             }
             return nil
         case .dot:
@@ -520,6 +525,9 @@ struct MenuBarView: View {
         }
         switch dns.upstreamMode {
         case .doh:
+            if let profile = NextDNSProfile(dns.dohURL) {
+                return "NextDNS \(profile.id) · DoH"
+            }
             if let host = URL(string: dns.dohURL)?.host {
                 return "\(host) · DoH"
             }
@@ -599,6 +607,8 @@ struct MenuBarView: View {
                             controller.setDNSUpstreamFromUI(mode: .dot, dotHost: "9.9.9.9", dotServerName: "dns.quad9.net")
                         case .cloudflareDoH:
                             controller.setDNSUpstreamFromUI(mode: .doh, dohURL: "https://1.1.1.1/dns-query")
+                        case .nextDNS:
+                            controller.selectNextDNSFromUI()
                         }
                     }
                 )
@@ -1051,6 +1061,9 @@ struct MenuBarView: View {
                         get: { controller.config.vpnAutoConnect },
                         set: { controller.setVPNAutoConnectFromUI($0) }
                     ))
+                }
+                Button("NextDNS Profile…") {
+                    controller.editNextDNSProfileFromUI()
                 }
                 Divider()
                 Button(copiedMCPFeedback ? "MCP Config Copied!" : "Copy MCP Config") {

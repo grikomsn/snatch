@@ -331,6 +331,8 @@ public struct DNSConfig: Codable, Equatable, Sendable {
     public var allowlist: [String]
     public var subscriptions: [DNSBlocklistSubscription]
     public var bypassLocalDomains: [String]
+    /// Last NextDNS DoH URL used, so the preset can be reselected after switching away.
+    public var nextDNSURL: String?
 
     public init(
         enabled: Bool = true,
@@ -342,7 +344,8 @@ public struct DNSConfig: Codable, Equatable, Sendable {
         blocklist: [String] = [],
         allowlist: [String] = [],
         subscriptions: [DNSBlocklistSubscription] = DNSBlocklistSubscription.defaultSubscriptions,
-        bypassLocalDomains: [String] = ["local", "lan", "home.arpa", "internal", "localhost", "ts.net"]
+        bypassLocalDomains: [String] = ["local", "lan", "home.arpa", "internal", "localhost", "ts.net"],
+        nextDNSURL: String? = nil
     ) {
         self.enabled = enabled
         self.upstreamMode = upstreamMode
@@ -354,6 +357,7 @@ public struct DNSConfig: Codable, Equatable, Sendable {
         self.allowlist = allowlist
         self.subscriptions = subscriptions
         self.bypassLocalDomains = bypassLocalDomains
+        self.nextDNSURL = nextDNSURL
     }
 
     public init(from decoder: Decoder) throws {
@@ -368,6 +372,7 @@ public struct DNSConfig: Codable, Equatable, Sendable {
         self.allowlist = try c.decodeIfPresent([String].self, forKey: .allowlist) ?? []
         self.subscriptions = try c.decodeIfPresent([DNSBlocklistSubscription].self, forKey: .subscriptions) ?? DNSBlocklistSubscription.defaultSubscriptions
         self.bypassLocalDomains = try c.decodeIfPresent([String].self, forKey: .bypassLocalDomains) ?? ["local", "lan", "home.arpa", "internal", "localhost", "ts.net"]
+        self.nextDNSURL = try c.decodeIfPresent(String.self, forKey: .nextDNSURL)
     }
 }
 
