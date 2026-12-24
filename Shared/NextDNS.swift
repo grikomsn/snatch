@@ -1,15 +1,9 @@
 import Foundation
 
-/// A NextDNS profile used as Snatch's DoH upstream.
-///
-/// NextDNS certificates only cover `dns.nextdns.io`, not the resolver IPs, so unlike the
-/// Quad9 and Cloudflare presets the DoH URL has to use a hostname. Resolving that hostname
-/// can loop back into Snatch's own DNS proxy, so the proxy answers it itself with
-/// NextDNS's anycast addresses (see `bootstrapResponse`).
+/// A NextDNS profile used as Snatch's DoH upstream. The URL has to use the hostname, because
+/// NextDNS certificates don't cover its resolver IPs.
 public struct NextDNSProfile: Equatable, Sendable {
     public static let dohHost = "dns.nextdns.io"
-    static let anycastIPv4 = ["45.90.28.0", "45.90.30.0"]
-    static let anycastIPv6 = ["2a07:a8c0::", "2a07:a8c1::"]
 
     public let id: String
     /// Optional device name shown in the NextDNS logs, taken from a pasted DoH URL.
@@ -53,19 +47,5 @@ public struct NextDNSProfile: Equatable, Sendable {
 
     private static func isValidID(_ value: String) -> Bool {
         value.range(of: "^[A-Za-z0-9]{6}$", options: .regularExpression) != nil
-    }
-
-    /// Answers a lookup of `dns.nextdns.io` while it is the active DoH upstream.
-    /// Returns nil for every other query, which then takes the normal path.
-    public static func bootstrapResponse(for query: Data, domain: String, dns: DNSConfig) -> Data? {
-        guard dns.enabled, dns.upstreamMode == .doh,
-              RuleEngine.normalizeDomain(domain) == dohHost,
-              URL(string: dns.dohURL)?.host?.lowercased() == dohHost else { return nil }
-        return DNSWireParser.synthesizeAddressResponse(
-            for: query,
-            ipv4s: anycastIPv4,
-            ipv6s: anycastIPv6,
-            ttl: 300
-        )
     }
 }
