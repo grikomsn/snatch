@@ -39,6 +39,8 @@ No Pine? Pick **Ask Me** (`ask_user`) from the menu bar. Same 3-tier filter, exc
 
 System-wide DoH (RFC 8484, defaults to Quad9 `9.9.9.9`) or DoT (`TLS:853`), sharing an in-memory IP→domain cache directly with the firewall.
 
+**NextDNS:** Pick **NextDNS** in the menu bar and enter your profile ID, or paste its DoH address to keep a device name. Snatch remembers the profile when you switch resolvers; change it under **More → NextDNS Profile…**. Agents can use `snatch_set_dns_upstream` with `doh_url: https://dns.nextdns.io/<profile-id>`.
+
 Lookup-time blocking runs in `O(labels)`: **HaGeZi Multi Light** and **HaGeZi Threat Intel** are on by default, with **OISD Small**, **HaGeZi Multi Pro**, and custom HTTPS domain/hosts/AdBlock lists one click away. Allowlists always override blocklists, and `.local` or split DNS (Tailscale MagicDNS `*.ts.net`) pass straight through.
 
 ### Built-In WireGuard VPN

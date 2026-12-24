@@ -256,6 +256,28 @@ final class DNSProxyProvider: NEDNSProxyProvider {
         let queryBytes = queryData.count
         let (dnsConfig, blockReason) = ExtensionCore.shared.dnsConfigAndBlockReason(for: question?.domain)
 
+        // 0. NextDNS DoH bootstrap. Answered ahead of the blocklists and the upstream limiter:
+        // every in-flight DoH query may be waiting on this lookup, so it must never be refused.
+        if let bootstrap = NextDNSProfile.bootstrapResponse(for: queryData, domain: domain, dns: dnsConfig) {
+            ExtensionCore.shared.recordDNS(DNSLogEntry(
+                domain: domain,
+                queryType: qtype,
+                process: process,
+                action: "local_passthrough",
+                rcode: "NOERROR",
+                upstream: "nextdns_bootstrap",
+                resolvedIPs: DNSWireParser.parseAnswerIPs(from: bootstrap).map(\.ip),
+                latencyMs: (CFAbsoluteTimeGetCurrent() - start) * 1000.0,
+                queryBytes: queryBytes,
+                responseBytes: bootstrap.count,
+                subdomainEntropy: metrics.subdomainEntropy,
+                maxLabelLength: metrics.maxLabelLength,
+                labelCount: metrics.labelCount
+            ))
+            completion(bootstrap)
+            return
+        }
+
         // 1. Check DNS blocklist (manual + subscribed lists, respecting allowlist)
         if let blockReason {
             let blocked = DNSWireParser.synthesizeBlockedResponse(for: queryData)

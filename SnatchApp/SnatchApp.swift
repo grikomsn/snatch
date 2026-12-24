@@ -609,6 +609,41 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         _ = mcpSetDNSUpstream(mode: mode, dohURL: dohURL, dotHost: dotHost, dotServerName: dotServerName, dotPort: 853)
     }
 
+    /// Switches to the remembered NextDNS profile, or asks for one on first use.
+    func selectNextDNSFromUI() {
+        if let url = config.dns.nextDNSURL {
+            setDNSUpstreamFromUI(mode: .doh, dohURL: url)
+        } else {
+            editNextDNSProfileFromUI()
+        }
+    }
+
+    func editNextDNSProfileFromUI() {
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.placeholderString = "abc123"
+        field.stringValue = config.dns.nextDNSURL
+            .flatMap { NextDNSProfile($0) }
+            .map { $0.deviceName == nil ? $0.id : $0.dohURL } ?? ""
+
+        let alert = NSAlert()
+        alert.messageText = "Use NextDNS"
+        alert.informativeText = "Enter your profile ID, or paste the DNS-over-HTTPS address from the Setup tab at my.nextdns.io."
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Use NextDNS")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+
+        NSApp.activate(ignoringOtherApps: true)
+        while alert.runModal() == .alertFirstButtonReturn {
+            if let profile = NextDNSProfile(field.stringValue) {
+                setDNSUpstreamFromUI(mode: .doh, dohURL: profile.dohURL)
+                return
+            }
+            alert.alertStyle = .warning
+            alert.informativeText = "That isn't a NextDNS profile. Enter the six-character profile ID, such as abc123, or the full address https://dns.nextdns.io/abc123."
+        }
+    }
+
     func setVPNFromUI(enabled: Bool, profile: String? = nil) {
         if enabled, let target = profile ?? wireGuardManager.selectedProfile {
             config = ruleStore.updateConfig { $0.vpnPreferredProfile = target }
@@ -1304,6 +1339,9 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         let updated = ruleStore.updateConfig { cfg in
             cfg.dns.upstreamMode = mode
             if let dohURL { cfg.dns.dohURL = dohURL }
+            if mode == .doh, let profile = NextDNSProfile(cfg.dns.dohURL) {
+                cfg.dns.nextDNSURL = profile.dohURL
+            }
             if let dotHost { cfg.dns.dotHost = dotHost }
             if let dotServerName { cfg.dns.dotServerName = dotServerName }
             if let dotPort { cfg.dns.dotPort = dotPort }
