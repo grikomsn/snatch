@@ -1990,4 +1990,30 @@ final class SnatchCoreTests: XCTestCase {
         let socketsRes = try callTool("snatch_listening_sockets", args: ["include_loopback": true])
         XCTAssertNotNil(socketsRes["sockets"])
     }
+
+    // MARK: - Menu Bar Icon Preference
+
+    func testMenuBarIconPreferenceDefaultsToVisibleAndPersists() throws {
+        let suite = "snatch-tests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertTrue(MenuBarIconPreference(defaults: defaults).isVisible)
+        MenuBarIconPreference(defaults: defaults).isVisible = false
+        XCTAssertFalse(MenuBarIconPreference(defaults: defaults).isVisible)
+        MenuBarIconPreference(defaults: defaults).isVisible = true
+        XCTAssertTrue(MenuBarIconPreference(defaults: defaults).isVisible)
+    }
+
+    func testPanelOpensAtLaunchOnlyForManualLaunchWithHiddenIcon() {
+        func opens(_ iconVisible: Bool, _ isOpenEvent: Bool, _ isLoginItem: Bool) -> Bool {
+            MenuBarIconPreference.shouldOpenPanelAtLaunch(
+                iconVisible: iconVisible, isOpenEvent: isOpenEvent, isLoginItem: isLoginItem
+            )
+        }
+        XCTAssertTrue(opens(false, true, false))
+        XCTAssertFalse(opens(false, true, true), "login launches stay silent")
+        XCTAssertFalse(opens(false, false, false), "unknown launches stay silent")
+        XCTAssertFalse(opens(true, true, false), "the icon is already reachable")
+    }
 }

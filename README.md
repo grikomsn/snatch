@@ -48,6 +48,10 @@ Embedded `wireguard-go` (`NEPacketTunnelProvider`) inside the System Extension. 
 - **Import:** Load any `.conf` or provider `.zip` (Mullvad, IVPN, ProtonVPN, self-hosted) via **WireGuard VPN → Import…** or `snatch_import_vpn_config`. Strips `DNS =` and shell hooks (`PreUp`/`PostUp`/`PreDown`/`PostDown`), writes sanitized profiles to `~/.config/snatch/vpn/` (`0600`), and never logs private keys, returns them over MCP, or saves them to `/Library/Preferences`.
 - **Tailscale coexistence:** Sets `excludeLocalNetworks = true` on `NEPacketTunnelNetworkSettings` plus exclusions for `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, and peer endpoints. Regular internet routes over WireGuard, LAN and Tailscale stay direct, and public DNS stays encrypted while `*.ts.net` routes to MagicDNS.
 
+### Hide the Menu Bar Icon
+
+Turn off **More → Show Menu Bar Icon**. Snatch keeps running, and opening it again from Applications or Spotlight brings the panel back. If the icon doesn't return when you turn it on, check that Snatch is allowed in **System Settings → Menu Bar**, then quit and reopen it.
+
 ### Telemetry & Security Sweeps
 
 Snatch streams flow events, `NEFilterReport` byte/duration stats, and DNS queries in batches from the extension's 8,192-entry staging buffers into a local SQLite WAL database at `~/.config/snatch/telemetry.db` (`0600`, 512 MiB cap, auto-pruned):
