@@ -932,9 +932,18 @@ public struct TailscaleMagicDNSSnapshot: Codable, Equatable, Sendable {
     public var suffix: String
     public var hosts: [String: TailscaleMagicDNSRecord]
 
-    public init(suffix: String = "", hosts: [String: TailscaleMagicDNSRecord] = [:]) {
+    /// Domains the tailnet resolves with its own nameservers. Optional so that an app and
+    /// extension from different versions can still talk to each other.
+    public var splitDNSDomains: [String]?
+
+    public init(suffix: String = "", hosts: [String: TailscaleMagicDNSRecord] = [:], splitDNSDomains: [String]? = nil) {
         self.suffix = suffix
         self.hosts = hosts
+        self.splitDNSDomains = splitDNSDomains
+    }
+
+    public func isSplitDNSDomain(_ domain: String) -> Bool {
+        splitDNSDomains?.contains { RuleEngine.matchesDomainPattern("*.\($0)", host: domain) } ?? false
     }
 
     public var isEmpty: Bool {

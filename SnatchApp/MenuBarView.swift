@@ -59,6 +59,7 @@ struct MenuBarView: View {
     @State private var vpnImportHovered = false
     @State private var blocklistHovered = false
     @State private var moreHovered = false
+    @State private var exitNodeHovered = false
     @State private var hoveredMode: FirewallMode?
     @State private var modeAnchorView: NSView?
 
@@ -803,7 +804,12 @@ struct MenuBarView: View {
             .padding(.horizontal, 11)
             .padding(.vertical, 9)
 
-            // Row 4 (Pine mode only): Pine Agent SSE + Copy Pine Info, or Get Pine callout if Pine isn't running
+            if let tailscale = controller.tailscaleStatus {
+                cardDivider
+                tailscaleRow(tailscale)
+            }
+
+            // Last row (Pine mode only): Pine Agent SSE + Copy Pine Info, or Get Pine callout if Pine isn't running
             if controller.config.mode == .smartGuard {
                 cardDivider
 
@@ -913,6 +919,107 @@ struct MenuBarView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Pmndre.line.opacity(0.85), lineWidth: 0.5)
         )
+    }
+
+    // MARK: - Tailscale
+
+    private func tailscaleRow(_ status: TailscaleStatus) -> some View {
+        HStack(spacing: 10) {
+            statusDot(active: status.isRunning, warning: controller.tailscaleError != nil)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Tailscale")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Pmndre.text)
+                Text(tailscaleStatusText(status))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(controller.tailscaleError == nil ? Pmndre.textMuted : Pmndre.bad)
+                    .lineLimit(1)
+                    .help(controller.tailscaleError ?? "")
+            }
+            Spacer()
+            if controller.isTailscaleBusy {
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.65)
+            }
+            if status.isRunning && !status.exitNodes.isEmpty {
+                exitNodeMenu(status)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+    }
+
+    private func exitNodeMenu(_ status: TailscaleStatus) -> some View {
+        // WireGuard and an exit node both claim the default route.
+        let blockedByVPN = controller.wireGuardManager.isConnected && status.activeExitNode == nil
+        let ownNodes = status.exitNodes.filter { $0.country == nil }
+        let countries = Dictionary(grouping: status.exitNodes.filter { $0.country != nil }) { $0.country ?? "" }
+
+        return Menu {
+            Button { controller.setTailscaleExitNodeFromUI(nil) } label: {
+                checkedLabel("None", checked: status.activeExitNode == nil)
+            }
+            Divider()
+            ForEach(ownNodes) { exitNodeButton($0) }
+            ForEach(countries.keys.sorted(), id: \.self) { country in
+                Menu(country) {
+                    ForEach(countries[country] ?? []) { exitNodeButton($0) }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text("Exit Node")
+                    .font(.system(size: 10.5, weight: .medium))
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 8.5, weight: .semibold))
+            }
+            .foregroundStyle(exitNodeHovered ? Pmndre.text : Pmndre.textMuted)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(
+                exitNodeHovered ? Pmndre.hoverHigh : Pmndre.sunk.opacity(0.65),
+                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(Pmndre.line.opacity(0.8), lineWidth: 0.5)
+            )
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { exitNodeHovered = $0 }
+        .disabled(controller.isTailscaleBusy || blockedByVPN)
+        .opacity(blockedByVPN ? 0.4 : 1.0)
+        .help(blockedByVPN ? "Disconnect WireGuard VPN to use an exit node" : "Route internet traffic through a Tailscale exit node")
+    }
+
+    private func exitNodeButton(_ node: TailscaleStatus.ExitNode) -> some View {
+        let name = node.city.map { "\($0) (\(node.name))" } ?? node.name
+        return Button { controller.setTailscaleExitNodeFromUI(node.id) } label: {
+            checkedLabel(node.isOnline ? name : "\(name) (offline)", checked: node.isActive)
+        }
+        .disabled(!node.isOnline && !node.isActive)
+    }
+
+    @ViewBuilder
+    private func checkedLabel(_ title: String, checked: Bool) -> some View {
+        if checked {
+            Label(title, systemImage: "checkmark")
+        } else {
+            Text(title)
+        }
+    }
+
+    private func tailscaleStatusText(_ status: TailscaleStatus) -> String {
+        if let error = controller.tailscaleError { return error }
+        guard status.isRunning else {
+            return status.backendState == "NeedsLogin" ? "Signed out" : "Off"
+        }
+        guard let node = status.activeExitNode else { return "Connected" }
+        return node.isOnline ? "Via \(node.name)" : "Exit node \(node.name) is offline"
     }
 
     private var filterStatusText: String {

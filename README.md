@@ -48,6 +48,12 @@ Embedded `wireguard-go` (`NEPacketTunnelProvider`) inside the System Extension. 
 - **Import:** Load any `.conf` or provider `.zip` (Mullvad, IVPN, ProtonVPN, self-hosted) via **WireGuard VPN → Import…** or `snatch_import_vpn_config`. Strips `DNS =` and shell hooks (`PreUp`/`PostUp`/`PreDown`/`PostDown`), writes sanitized profiles to `~/.config/snatch/vpn/` (`0600`), and never logs private keys, returns them over MCP, or saves them to `/Library/Preferences`.
 - **Tailscale coexistence:** Sets `excludeLocalNetworks = true` on `NEPacketTunnelNetworkSettings` plus exclusions for `100.64.0.0/10`, `fd7a:115c:a1e0::/48`, and peer endpoints. Regular internet routes over WireGuard, LAN and Tailscale stay direct, and public DNS stays encrypted while `*.ts.net` routes to MagicDNS.
 
+### Tailscale
+
+When Tailscale is installed, the panel shows its state and an **Exit Node** menu. The menu is disabled while WireGuard VPN is connected, because both claim the default route. Agents can read the state and exit node in `snatch_status`, but can't change them.
+
+Split DNS domains set in the Tailscale admin console resolve through Tailscale instead of Snatch's public resolver. This doesn't apply while WireGuard VPN is connected, when macOS blocks Snatch from reaching Tailscale's resolver.
+
 ### Telemetry & Security Sweeps
 
 Snatch streams flow events, `NEFilterReport` byte/duration stats, and DNS queries in batches from the extension's 8,192-entry staging buffers into a local SQLite WAL database at `~/.config/snatch/telemetry.db` (`0600`, 512 MiB cap, auto-pruned):

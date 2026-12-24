@@ -641,7 +641,7 @@ public final class MCPHandler {
     public static let toolDefinitions: [[String: Any]] = [
         [
             "name": "snatch_status",
-            "description": "Get Snatch firewall, encrypted DNS, and WireGuard VPN status, mode, active counts, extension health, and SSE subscribers.",
+            "description": "Get Snatch firewall, encrypted DNS, WireGuard VPN, and Tailscale status, mode, active counts, extension health, and SSE subscribers.",
             "inputSchema": ["type": "object", "properties": [:]],
             "annotations": ["readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false]
         ],

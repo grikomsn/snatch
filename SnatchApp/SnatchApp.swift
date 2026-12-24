@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Foundation
+import Network
 import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
@@ -22,6 +23,10 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     @Published var xpcConnected = false
     @Published var sseClientCount = 0
     @Published var isPineRunning = false
+    /// Nil until the Tailscale CLI has answered once, so the row stays hidden without Tailscale.
+    @Published var tailscaleStatus: TailscaleStatus?
+    @Published var tailscaleError: String?
+    @Published var isTailscaleBusy = false
     @Published var launchAtLogin = false
     @Published var serverError: String?
 
@@ -41,6 +46,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
     private var lastTailscaleSnapshot: TailscaleMagicDNSSnapshot?
     private var lastTailscaleSyncAt: Date = .distantPast
     private var tailscaleSyncTimer: Timer?
+    private let tailscalePathMonitor = NWPathMonitor()
     private var batchWorkItem: DispatchWorkItem?
     private var lastBatchSentAt: Date = .distantPast
     private var seenAuditPairs = Set<String>()
@@ -323,6 +329,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         refreshPineRunningStatus()
         refreshTailscaleMagicDNS(force: true)
         updateTailscaleSyncTimer()
+        startTailscalePathMonitor()
 
         // Background retention pruning for the persistent SQLite telemetry DB (startup + every 6h)
         DispatchQueue.global(qos: .background).asyncAfter(deadline: .now() + 10.0) { [weak self] in
@@ -359,11 +366,64 @@ final class AppController: ObservableObject, SnatchControlDelegate {
         }
     }
 
-    /// Syncs the local Tailscale MagicDNS peer table to the System Extension so `*.ts.net`
+    /// Resyncs when an interface comes or goes, so split DNS routes arrive when Tailscale
+    /// connects after Snatch without polling in the background.
+    private func startTailscalePathMonitor() {
+        guard Self.findTailscaleCLI() != nil else { return }
+        var pending: DispatchWorkItem?
+        tailscalePathMonitor.pathUpdateHandler = { [weak self] _ in
+            pending?.cancel()
+            let work = DispatchWorkItem { self?.refreshTailscaleMagicDNS(force: true) }
+            pending = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
+        }
+        tailscalePathMonitor.start(queue: .main)
+    }
+
+    private static func runTailscale(_ arguments: [String]) -> (status: Int32, stdout: Data, stderr: String)? {
+        guard let cli = findTailscaleCLI() else { return nil }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: cli)
+        proc.arguments = arguments
+        let stdout = Pipe()
+        let stderr = Pipe()
+        proc.standardOutput = stdout
+        proc.standardError = stderr
+        do {
+            try proc.run()
+        } catch {
+            return nil
+        }
+        let out = stdout.fileHandleForReading.readDataToEndOfFile()
+        let err = stderr.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        return (proc.terminationStatus, out, String(decoding: err, as: UTF8.self))
+    }
+
+    /// Routes internet traffic through a Tailscale exit node, or directly when `ip` is nil.
+    /// UI only: agents can read the exit node in `snatch_status` but not change it.
+    func setTailscaleExitNodeFromUI(_ ip: String?) {
+        isTailscaleBusy = true
+        tailscaleError = nil
+        tailscaleSyncQueue.async { [weak self] in
+            let result = Self.runTailscale(["set", "--exit-node=\(ip ?? "")"])
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isTailscaleBusy = false
+                if result?.status != 0 {
+                    let detail = result?.stderr.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    self.tailscaleError = detail.isEmpty ? "Couldn't change the exit node" : detail
+                }
+                self.refreshTailscaleMagicDNS(force: true)
+            }
+        }
+    }
+
+    /// Syncs Tailscale status, split DNS routes, and the local MagicDNS peer table to the System Extension so `*.ts.net`
     /// resolution stays instant even when Snatch's native WireGuard `PacketTunnelProvider`
     /// shares the extension process with `DNSProxyProvider` (where macOS NECP blocks utun access).
     func refreshTailscaleMagicDNS(force: Bool) {
-        guard let cli = Self.findTailscaleCLI() else { return }
+        guard Self.findTailscaleCLI() != nil else { return }
         tailscaleSyncQueue.async { [weak self] in
             guard let self else { return }
             let now = Date()
@@ -372,23 +432,15 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             }
             self.lastTailscaleSyncAt = now
 
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: cli)
-            proc.arguments = ["status", "--json"]
-            let stdout = Pipe()
-            let stderr = Pipe()
-            proc.standardOutput = stdout
-            proc.standardError = stderr
-            do {
-                try proc.run()
-            } catch {
-                return
+            guard let result = Self.runTailscale(["status", "--json"]), result.status == 0 else { return }
+            let status = TailscaleStatus(statusJSONData: result.stdout)
+            DispatchQueue.main.async {
+                if self.tailscaleStatus != status { self.tailscaleStatus = status }
             }
-            let data = stdout.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            guard proc.terminationStatus == 0,
-                  let snapshot = TailscaleMagicDNSParser.parse(statusJSONData: data) else {
-                return
+            guard var snapshot = TailscaleMagicDNSParser.parse(statusJSONData: result.stdout) else { return }
+            // Tailscale versions without `dns status --json` fail here and simply have no routes.
+            if let dns = Self.runTailscale(["dns", "status", "--json"]), dns.status == 0 {
+                snapshot.splitDNSDomains = TailscaleSplitDNSParser.parse(dnsStatusJSONData: dns.stdout)
             }
             if force || snapshot != self.lastTailscaleSnapshot {
                 self.lastTailscaleSnapshot = snapshot
@@ -446,6 +498,7 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             popoverRefreshTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
                 self?.refreshStats()
                 self?.wireGuardManager.refresh()
+                self?.refreshTailscaleMagicDNS(force: false)
                 if self?.config.mode == .smartGuard {
                     self?.refreshPineRunningStatus()
                 }
@@ -961,8 +1014,18 @@ final class AppController: ObservableObject, SnatchControlDelegate {
             "total_bytes_in": currentStats.totalBytesIn,
             "active_flow_count": currentStats.activeFlowCount,
             "telemetry_db": telemetryDBSummaryDict(),
-            "vpn": vpnDict
+            "vpn": vpnDict,
+            "tailscale": tailscaleStatusDict()
         ]
+    }
+
+    private func tailscaleStatusDict() -> [String: Any] {
+        let result = tailscaleSyncQueue.sync { Self.runTailscale(["status", "--json"]) }
+        guard let result, result.status == 0, let status = TailscaleStatus(statusJSONData: result.stdout) else {
+            return ["state": "unavailable"]
+        }
+        let domains = tailscaleSyncQueue.sync { lastTailscaleSnapshot?.splitDNSDomains ?? [] }
+        return status.dictionary(splitDNSDomains: domains)
     }
 
     private func telemetryDBSummaryDict() -> [String: Any] {

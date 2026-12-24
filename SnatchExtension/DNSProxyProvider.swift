@@ -306,11 +306,13 @@ final class DNSProxyProvider: NEDNSProxyProvider {
         // DNS is enabled, macOS sends ALL queries (including public domains) to 100.100.100.100.
         // Passing public domains to Tailscale IPNExtension both leaks DNS outside WireGuard and
         // fails if IPNExtension's en0-bound upstream socket is unreachable.
+        // Split DNS domains set by the tailnet admin are the exception. They pass through only
+        // when macOS already chose Tailscale's resolver, so they never reach another plain one.
+        let isTailscaleResolver = Self.isTailscaleMagicDNSEndpoint(originalEndpoint)
         if !dnsConfig.enabled
             || dnsConfig.upstreamMode == .system
-            || (question != nil && RuleEngine.isLocalBypassDomain(question!.domain, bypassSuffixes: dnsConfig.bypassLocalDomains)) {
-            let isTailscaleResolver = Self.isTailscaleMagicDNSEndpoint(originalEndpoint)
-
+            || (question != nil && RuleEngine.isLocalBypassDomain(question!.domain, bypassSuffixes: dnsConfig.bypassLocalDomains))
+            || (isTailscaleResolver && ExtensionCore.shared.shouldUseTailscaleSplitDNS(for: domain)) {
             // When native WireGuard (PacketTunnelProvider) is active in this same System Extension
             // process, macOS NECP denies NWConnection access to Tailscale's utun (100.100.100.100 /
             // fd7a:115c:a1e0::53). Answer Tailscale MagicDNS directly from the synced peer map
