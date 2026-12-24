@@ -1,8 +1,8 @@
 SCHEME := Snatch
 CONFIGURATION ?= Release
 DERIVED := build/DerivedData
-APP_SRC := $(DERIVED)/Build/Products/$(CONFIGURATION)/Snatch.app
-APP_DST := /Applications/Snatch.app
+APP_SRC := $(DERIVED)/Build/Products/$(CONFIGURATION)/Snatch Dev.app
+APP_DST := /Applications/Snatch Dev.app
 
 .PHONY: generate build test install run release clean
 

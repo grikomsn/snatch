@@ -25,7 +25,7 @@
 	<key>NetworkExtension</key>
 	<dict>
 		<key>NEMachServiceName</key>
-		<string>$(TeamIdentifierPrefix)dev.drcmda.snatch.network.v$(CURRENT_PROJECT_VERSION)</string>
+		<string>$(TeamIdentifierPrefix)com.grikomsn.snatch.network.v$(CURRENT_PROJECT_VERSION)</string>
 		<key>NEProviderClasses</key>
 		<dict>
 			<key>com.apple.networkextension.filter-data</key>

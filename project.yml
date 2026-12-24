@@ -1,6 +1,6 @@
 name: Snatch
 options:
-  bundleIdPrefix: dev.drcmda.snatch
+  bundleIdPrefix: com.grikomsn.snatch
   deploymentTarget:
     macOS: "15.0"
   xcodeVersion: "27.0"
@@ -8,13 +8,13 @@ options:
 
 settings:
   base:
-    DEVELOPMENT_TEAM: 4PA764VSFN
+    DEVELOPMENT_TEAM: 7B8LDZ4NQU
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.0"
     MACOSX_DEPLOYMENT_TARGET: "15.0"
     ENABLE_HARDENED_RUNTIME: YES
     GENERATE_INFOPLIST_FILE: NO
-    CURRENT_PROJECT_VERSION: "19"
+    CURRENT_PROJECT_VERSION: "19.5"
     OTHER_LDFLAGS: "$(inherited) -lbsm -lsqlite3"
 
 targets:
@@ -34,9 +34,9 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_NAME: Snatch
+        PRODUCT_NAME: Snatch Dev
         PRODUCT_MODULE_NAME: Snatch
-        PRODUCT_BUNDLE_IDENTIFIER: dev.drcmda.snatch
+        PRODUCT_BUNDLE_IDENTIFIER: com.grikomsn.snatch
         INFOPLIST_FILE: SnatchApp/Info.plist
         CODE_SIGN_ENTITLEMENTS: SnatchApp/SnatchApp.entitlements
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/../Frameworks"
@@ -63,9 +63,9 @@ targets:
         basedOnDependencyAnalysis: false
     settings:
       base:
-        PRODUCT_NAME: dev.drcmda.snatch.network
+        PRODUCT_NAME: com.grikomsn.snatch.network
         PRODUCT_MODULE_NAME: SnatchNetworkExtension
-        PRODUCT_BUNDLE_IDENTIFIER: dev.drcmda.snatch.network
+        PRODUCT_BUNDLE_IDENTIFIER: com.grikomsn.snatch.network
         WRAPPER_EXTENSION: systemextension
         INFOPLIST_FILE: SnatchExtension/Info.plist
         CODE_SIGN_ENTITLEMENTS: SnatchExtension/SnatchExtension.entitlements
@@ -95,7 +95,7 @@ targets:
     settings:
       base:
         PRODUCT_NAME: SnatchCoreTests
-        PRODUCT_BUNDLE_IDENTIFIER: dev.drcmda.snatch.tests
+        PRODUCT_BUNDLE_IDENTIFIER: com.grikomsn.snatch.tests
         GENERATE_INFOPLIST_FILE: YES
         CODE_SIGN_IDENTITY: "-"
         CODE_SIGNING_REQUIRED: NO

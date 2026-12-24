@@ -1,9 +1,9 @@
 import Foundation
 
 public enum SharedConstants {
-    public static let teamID = "4PA764VSFN"
-    public static let appBundleID = "dev.drcmda.snatch"
-    public static let extensionBundleID = "dev.drcmda.snatch.network"
+    public static let teamID = "7B8LDZ4NQU"
+    public static let appBundleID = "com.grikomsn.snatch"
+    public static let extensionBundleID = "com.grikomsn.snatch.network"
     public static var machServiceName: String {
         let build = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "1"
         return "\(teamID).\(extensionBundleID).v\(build)"

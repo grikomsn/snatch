@@ -62,9 +62,9 @@ if [ "$EXPORTED" -ne 1 ]; then
   exit 1
 fi
 
-APP_PATH="$EXPORT_DIR/Snatch.app"
+APP_PATH="$EXPORT_DIR/Snatch Dev.app"
 echo "==> Verifying codesign, stapler, and Gatekeeper assessment"
-lipo -info "$APP_PATH/Contents/MacOS/Snatch" "$APP_PATH/Contents/Library/SystemExtensions/dev.drcmda.snatch.network.systemextension/Contents/MacOS/dev.drcmda.snatch.network"
+lipo -info "$APP_PATH/Contents/MacOS/Snatch Dev" "$APP_PATH/Contents/Library/SystemExtensions/com.grikomsn.snatch.network.systemextension/Contents/MacOS/com.grikomsn.snatch.network"
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 xcrun stapler validate "$APP_PATH"
 spctl -a -vvv -t exec "$APP_PATH"

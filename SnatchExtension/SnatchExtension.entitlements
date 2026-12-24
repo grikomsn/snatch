@@ -12,7 +12,7 @@
 	<false/>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>$(TeamIdentifierPrefix)dev.drcmda.snatch</string>
+		<string>$(TeamIdentifierPrefix)com.grikomsn.snatch</string>
 	</array>
 </dict>
 </plist>
